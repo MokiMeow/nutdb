@@ -6,7 +6,45 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Preserve Raft log suffixes on delayed heartbeats and short matching batches;
+  advance commit only through the request's matched prefix, reject committed
+  conflicts, and avoid indexing a leader log with a longer follower's length.
+- Validate checksummed snapshot graphs before recursive traversal, rejecting
+  cycles, shared or unreachable pages, invalid key bounds and occupancy,
+  unbalanced leaves, overflowing metadata, and empty snapshot files.
+- Fail closed after WAL append/sync/reset errors; prevent checkpoints, MVCC
+  operations, and Raft acknowledgements from using uncertain state until recovery.
+  Sync recovered WAL contents and Unix directory ancestry before use, including
+  the current directory for relative checkpoint paths.
+- Preserve committed TCP values while replacements are staged, validate exact
+  commit versions, reject conflicting replication, and require strict majorities
+  with successful state retrieval. Empty keys/values, Unicode, and tombstones
+  now survive replication and failover.
+- Make explicit SQL transactions rollback-only after parsing or execution
+  errors so later COMMIT cannot persist partially executed statements.
+- Reject checksummed slotted pages with overlapping cells or free-space offsets.
+
+### Added
+- Adversarial Raft ordering/conflict regressions and snapshot fixtures with
+  valid checksums but malformed structure.
+- Partial-write and sync-failure injection, transactional error/reopen tests,
+  staged-replication crash/torn-record tests, and two/four-node quorum regressions.
+- A dependency-free selective-range benchmark comparing pruned B-tree traversal
+  with the previous full-scan implementation.
+
+### Security
+- Restrict the unauthenticated TCP demonstration to loopback bind/peer addresses
+  and reject peer configurations that count the local node twice.
+
 ### Changed
+- Prune unrelated B-tree subtrees during range queries and seek directly to MVCC
+  prefixes instead of scanning the complete keyspace.
+- Store TCP committed/pending slots in a versioned envelope. Legacy records load
+  and migrate on write; upgrade all nodes together, as downgrade and mixed-version
+  operation are unsupported. WAL framing and page layouts remain unchanged.
+- Run debug and optimized tests in CI with read-only permissions and a time limit;
+  clarify actual storage paths, mutex behavior, upgrade requirements, and limits.
 - Expanded the README with exact host requirements and complete documentation
   navigation, and standardized first-party Markdown punctuation.
 

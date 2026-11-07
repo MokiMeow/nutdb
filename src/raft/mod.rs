@@ -27,11 +27,7 @@ impl RaftCluster {
         for id in ids {
             nodes.insert(
                 *id,
-                RaftNode::open(
-                    *id,
-                    path.as_ref().join(format!("node-{id}.raft.wal")),
-                    seed,
-                )?,
+                RaftNode::open(*id, path.as_ref().join(format!("node-{id}.raft.wal")), seed)?,
             );
             applied.insert(*id, Vec::new());
         }
@@ -115,7 +111,10 @@ impl RaftCluster {
 
     pub fn replicate(&mut self, leader: u64, command: Vec<u8>) -> io::Result<u64> {
         if self.stopped.contains(&leader) {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "raft: node stopped"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "raft: node stopped",
+            ));
         }
         let index = self
             .nodes
@@ -147,9 +146,7 @@ impl RaftCluster {
             if follower == leader {
                 continue;
             }
-            if self.stopped.contains(&follower)
-                || !self.transport.reachable(leader, follower)
-            {
+            if self.stopped.contains(&follower) || !self.transport.reachable(leader, follower) {
                 matched.push(0);
                 continue;
             }
@@ -208,15 +205,18 @@ impl RaftCluster {
             {
                 continue;
             }
-            let follower_len = self.nodes[&follower].last_log_index();
+            // Replication above matched the leader's log, not necessarily the
+            // follower's extra uncommitted suffix. Never index our log using
+            // a length supplied by the follower.
+            let matched_len = leader_log.len() as u64;
             let request = AppendEntries {
                 term,
                 leader_id: leader,
-                prev_log_index: follower_len,
-                prev_log_term: if follower_len == 0 {
+                prev_log_index: matched_len,
+                prev_log_term: if matched_len == 0 {
                     0
                 } else {
-                    leader_log[(follower_len - 1) as usize].term
+                    leader_log[(matched_len - 1) as usize].term
                 },
                 entries: Vec::new(),
                 leader_commit: commit,

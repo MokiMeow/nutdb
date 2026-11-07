@@ -2,7 +2,7 @@
 
 NutDB tests distributed behavior at three levels:
 
-1. `src/raft/` uses a deterministic in-memory transport to exhaustively exercise
+1. `src/raft/` uses a deterministic in-memory transport to exercise
    election, log matching, current-term commit, persistence, partitions, and
    ordered exactly-once application.
 2. `tests/cluster.rs` starts real TCP servers with separate durable data
@@ -16,6 +16,7 @@ Run the complete suite:
 
 ```bash
 cargo test
+cargo test --release --offline
 bash scripts/cluster-demo.sh
 ```
 
@@ -55,3 +56,31 @@ explicit peer blocking. They do not simulate Byzantine nodes, disk firmware
 lying about `fsync`, or arbitrary packet reordering. TCP replication uses
 majority fencing and durable staging; the standalone Raft state machine is not
 yet used as the live TCP server protocol.
+
+## Adversarial regressions
+
+- Snapshot fixtures have valid CRCs but cycles, duplicate links, misplaced
+  keys, unbalanced leaves, bad counts, or overlapping slotted cells.
+- WAL tests inject partial writes and sync errors; all later mutations fail
+  until recovery rather than acknowledging data behind a torn record.
+- Raft tests reorder short batches/heartbeats, reject committed conflicts,
+  preserve longer follower suffixes, and stop participation after I/O failures.
+- SQL tests fail after an UPDATE/DELETE has modified an earlier row, then try
+  COMMIT, rollback, new transactions, and reopen.
+- TCP tests kill the leader after staging, truncate pending/commit records,
+  corrupt checksums, migrate legacy snapshots, exercise empty values/deletes,
+  require strict majorities in two/four-node clusters, and reject public binds.
+
+These regressions are evidence for the specific tested failures, not an
+exhaustive distributed-systems proof. No test simulates a real disk losing power.
+
+## Selective range benchmark
+
+`cargo run --release --offline --example range_scan` compares the new pruned
+range traversal with the old full-tree-clone reference in the same process.
+Conditions: 100,000 keys, 64-byte values, 10 matching rows, 100 queries per
+sample, median of five samples, release build. In a Linux cloud run with Rust
+1.99.1, the pruned query measured 1.157 microseconds versus 24,529.946 microseconds
+for the reference. This is an in-memory selective-query microbenchmark, not an
+overall database throughput claim; results depend on workload and host. No
+fsync or durability guarantee is removed to obtain the improvement.

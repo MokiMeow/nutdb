@@ -177,6 +177,11 @@ majority-fenced leadership rather than Raft RPCs.
 
 ## Guarantees and limitations
 
+**Trusted-local demonstration, not a production database.** The TCP server
+accepts only loopback bind and peer addresses. Its administration and replication
+commands are unauthenticated; do not expose it through port forwarding or a
+public proxy. Use one owning process per data directory.
+
 NutDB guarantees checksummed torn-tail recovery, fsync-before-acknowledge,
 snapshot isolation with first-committer-wins write conflicts, and
 majority-before-acknowledge for the TCP key/value cluster. Tests manufacture
@@ -189,6 +194,18 @@ writes are key/value operations; SQL is currently local. The TCP service does
 not yet drive the Raft state machine. Durability also assumes the operating
 system and storage device honor `sync_file`; consumer hardware can lie about
 flush completion, and NutDB cannot detect that.
+
+Failed disk writes are indeterminate and require close/recovery before further
+mutations. Failed statements inside explicit SQL transactions require
+`ROLLBACK`; a later `COMMIT` cannot persist partial changes. TCP committed and
+pending values are now stored separately in a versioned envelope. Existing
+records migrate on write, but upgrade every node together and retain backups;
+older binaries cannot read the new envelope. See the
+[architecture and upgrade notes](docs/02-architecture.md).
+
+For a reproducible selective-range comparison, run
+`cargo run --release --offline --example range_scan`. It compares pruned
+traversal with the previous full-scan algorithm without changing durability.
 
 ## Repository layout
 

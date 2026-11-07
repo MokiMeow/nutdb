@@ -14,6 +14,10 @@
 //! Internal cell: [key_len:u32][value_len:u32][key][value][right_child:u64]
 //! first internal cell: [leftmost_child:u64]
 //! ```
+//!
+//! Page checksums protect bytes, not the graph they describe. Loading validates
+//! ordering, occupancy, ownership, child bounds, and leaf depth iteratively
+//! before any recursive lookup or traversal can observe the snapshot.
 
 use std::fs;
 use std::io;
@@ -74,7 +78,10 @@ impl BTreeIndex {
 
     fn get_from(&self, node_id: usize, key: &str) -> Option<&str> {
         let node = &self.nodes[node_id];
-        match node.keys.binary_search_by(|candidate| candidate.as_str().cmp(key)) {
+        match node
+            .keys
+            .binary_search_by(|candidate| candidate.as_str().cmp(key))
+        {
             Ok(index) => Some(node.values[index].as_str()),
             Err(_) if node.leaf() => None,
             Err(index) => self.get_from(node.children[index], key),
@@ -101,7 +108,10 @@ impl BTreeIndex {
     fn replace(&mut self, node_id: usize, key: &str, value: &str) -> bool {
         let (found, child) = {
             let node = &self.nodes[node_id];
-            match node.keys.binary_search_by(|candidate| candidate.as_str().cmp(key)) {
+            match node
+                .keys
+                .binary_search_by(|candidate| candidate.as_str().cmp(key))
+            {
                 Ok(index) => (Some(index), None),
                 Err(_) if node.leaf() => (None, None),
                 Err(index) => (None, Some(node.children[index])),
@@ -190,10 +200,37 @@ impl BTreeIndex {
     }
 
     pub fn range(&self, start: &str, end: &str) -> Vec<(String, String)> {
-        self.entries()
-            .into_iter()
-            .filter(|(key, _)| key.as_str() >= start && key.as_str() < end)
-            .collect()
+        let mut out = Vec::new();
+        if start < end {
+            self.collect_range(self.root, start, end, &mut out);
+        }
+        out
+    }
+
+    fn collect_range(
+        &self,
+        node_id: usize,
+        start: &str,
+        end: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let node = &self.nodes[node_id];
+        let mut index = node.keys.partition_point(|key| key.as_str() < start);
+        loop {
+            // Only the first boundary child can contain keys below start.
+            // Once a separator reaches end, its right-hand subtree is excluded.
+            if !node.leaf() {
+                self.collect_range(node.children[index], start, end, out);
+            }
+            let Some(key) = node.keys.get(index) else {
+                break;
+            };
+            if key.as_str() >= end {
+                break;
+            }
+            out.push((key.clone(), node.values[index].clone()));
+            index += 1;
+        }
     }
 
     pub fn entries(&self) -> Vec<(String, String)> {
@@ -301,7 +338,7 @@ impl BTreeIndex {
         let selected = path.to_path_buf();
         let mut pager = Pager::open(&selected, 64)?;
         if pager.page_count() == 0 {
-            return Ok(Self::new());
+            return Err(invalid("btree: empty snapshot has no metadata page"));
         }
         let meta = SlottedPage::from_bytes(pager.read(0)?)?;
         if meta.kind() != PageKind::Meta {
@@ -312,9 +349,14 @@ impl BTreeIndex {
             return Err(invalid("btree: malformed metadata"));
         }
         let root_page = take_u64(cells[0], 0)?;
-        let node_count = take_u64(cells[0], 8)? as usize;
-        let len = take_u64(cells[0], 16)? as usize;
-        if root_page == 0 || node_count == 0 || pager.page_count() != node_count as u64 + 1 {
+        let node_count = usize::try_from(take_u64(cells[0], 8)?)
+            .map_err(|_| invalid("btree: node count exceeds address space"))?;
+        let len = usize::try_from(take_u64(cells[0], 16)?)
+            .map_err(|_| invalid("btree: entry count exceeds address space"))?;
+        if root_page == 0
+            || node_count == 0
+            || (node_count as u64).checked_add(1) != Some(pager.page_count())
+        {
             return Err(invalid("btree: inconsistent metadata"));
         }
 
@@ -331,7 +373,8 @@ impl BTreeIndex {
                 if left.len() != 8 {
                     return Err(invalid("btree: malformed left child"));
                 }
-                node.children.push(page_to_index(take_u64(left, 0)?, node_count)?);
+                node.children
+                    .push(page_to_index(take_u64(left, 0)?, node_count)?);
                 first = 1;
             } else if page.kind() != PageKind::Leaf {
                 return Err(invalid("btree: unexpected node page kind"));
@@ -358,10 +401,65 @@ impl BTreeIndex {
 
         let root = page_to_index(root_page, node_count)?;
         let tree = Self { nodes, root, len };
-        if tree.entries().len() != len {
+        tree.validate()?;
+        Ok(tree)
+    }
+
+    /// Validate untrusted page links without following them recursively. A
+    /// valid CRC does not rule out a cycle, shared child, or misplaced key.
+    fn validate(&self) -> io::Result<()> {
+        let mut visited = vec![false; self.nodes.len()];
+        let mut pending = vec![(self.root, None::<&str>, None::<&str>, 0usize)];
+        let mut leaf_depth = None;
+        let mut entries = 0usize;
+        while let Some((id, lower, upper, depth)) = pending.pop() {
+            if std::mem::replace(&mut visited[id], true) {
+                return Err(invalid("btree: cycle or shared child page"));
+            }
+            let node = &self.nodes[id];
+            if node.keys.len() > MAX_KEYS
+                || (id != self.root && node.keys.len() < MIN_DEGREE - 1)
+                || (!node.leaf() && node.keys.is_empty())
+            {
+                return Err(invalid("btree: invalid node occupancy"));
+            }
+            let mut previous = lower;
+            for key in &node.keys {
+                let key = key.as_str();
+                if previous.is_some_and(|bound| key <= bound)
+                    || upper.is_some_and(|bound| key >= bound)
+                {
+                    return Err(invalid("btree: keys violate ordering or child bounds"));
+                }
+                previous = Some(key);
+            }
+            entries = entries
+                .checked_add(node.keys.len())
+                .ok_or_else(|| invalid("btree: entry count overflow"))?;
+            if node.leaf() {
+                if leaf_depth.is_some_and(|expected| expected != depth) {
+                    return Err(invalid("btree: leaves have different depths"));
+                }
+                leaf_depth = Some(depth);
+            } else {
+                for (index, child) in node.children.iter().enumerate() {
+                    let child_lower = if index == 0 {
+                        lower
+                    } else {
+                        Some(node.keys[index - 1].as_str())
+                    };
+                    let child_upper = node.keys.get(index).map(String::as_str).or(upper);
+                    pending.push((*child, child_lower, child_upper, depth + 1));
+                }
+            }
+        }
+        if visited.iter().any(|seen| !seen) {
+            return Err(invalid("btree: unreachable node page"));
+        }
+        if entries != self.len {
             return Err(invalid("btree: entry count mismatch"));
         }
-        Ok(tree)
+        Ok(())
     }
 }
 
@@ -383,12 +481,11 @@ fn publish_snapshot(path: &Path, temp: &Path, backup: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn sync_parent(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-    }
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::File::open(parent)?.sync_all()
 }
 
 #[cfg(not(unix))]
@@ -487,8 +584,143 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::BTreeIndex;
+    use super::{BTreeIndex, Node};
+    use crate::page::{PageKind, SlottedPage};
+
+    static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
+
+    fn reject_snapshot(tree: &BTreeIndex, expected: &str) {
+        let path = std::env::temp_dir().join(format!(
+            "nutdb-invalid-tree-{}-{}",
+            std::process::id(),
+            NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+        ));
+        // save writes valid page checksums even for these deliberately invalid
+        // graphs. Recovery must validate structure, not just CRCs.
+        tree.save(&path).unwrap();
+        let error = match BTreeIndex::load(&path) {
+            Ok(_) => panic!("accepted invalid snapshot: {expected}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(expected), "{error}");
+        fs::remove_file(path).unwrap();
+    }
+
+    fn populated_tree() -> BTreeIndex {
+        let mut tree = BTreeIndex::new();
+        for i in 0..1000 {
+            tree.insert(format!("{i:04}"), format!("value-{i}"));
+        }
+        tree
+    }
+
+    #[test]
+    fn pruned_ranges_match_full_ordered_scan_at_every_boundary() {
+        let mut tree = populated_tree();
+        for key in ["", "a", "aa", "é", "中", "🦀"] {
+            tree.insert(key.to_owned(), format!("value-{key}"));
+        }
+        let entries = tree.entries();
+        let bounds = [
+            "", "0000", "0001", "0007", "0063", "0064", "0500", "0999", "1000", "a", "ab", "é",
+            "中", "🦀", "🦁",
+        ];
+        for start in bounds {
+            for end in bounds {
+                let expected: Vec<_> = entries
+                    .iter()
+                    .filter(|(key, _)| key.as_str() >= start && key.as_str() < end)
+                    .cloned()
+                    .collect();
+                assert_eq!(tree.range(start, end), expected, "[{start:?}, {end:?})");
+            }
+        }
+        assert!(BTreeIndex::new().range("", "z").is_empty());
+    }
+
+    #[test]
+    fn checksummed_cycles_and_shared_children_are_rejected() {
+        let mut tree = populated_tree();
+        let root = tree.root;
+        tree.nodes[root].children[0] = root;
+        reject_snapshot(&tree, "cycle or shared child");
+
+        let mut tree = populated_tree();
+        let root = tree.root;
+        tree.nodes[root].children[0] = tree.nodes[root].children[1];
+        // Depending on traversal order, either ownership or key ranges reveal
+        // the invalid shared child. Both must return a format error.
+        reject_snapshot(&tree, "btree:");
+    }
+
+    #[test]
+    fn checksummed_unsorted_duplicate_and_out_of_range_keys_are_rejected() {
+        for duplicate in [false, true] {
+            let mut tree = populated_tree();
+            let leaf = tree.nodes.iter_mut().find(|node| node.leaf()).unwrap();
+            if duplicate {
+                leaf.keys[1] = leaf.keys[0].clone();
+            } else {
+                leaf.keys.swap(0, 1);
+            }
+            reject_snapshot(&tree, "ordering or child bounds");
+        }
+
+        let mut tree = populated_tree();
+        let root = tree.root;
+        let left = tree.nodes[root].children[0];
+        tree.nodes[left].keys[0] = tree.nodes[root].keys[0].clone();
+        reject_snapshot(&tree, "ordering or child bounds");
+    }
+
+    #[test]
+    fn unreachable_nodes_invalid_occupancy_and_entry_counts_are_rejected() {
+        let mut tree = populated_tree();
+        tree.nodes.push(Node::default());
+        reject_snapshot(&tree, "unreachable node");
+
+        let mut tree = populated_tree();
+        let leaf = tree.nodes.iter_mut().find(|node| node.leaf()).unwrap();
+        leaf.keys.clear();
+        leaf.values.clear();
+        reject_snapshot(&tree, "invalid node occupancy");
+
+        let mut tree = populated_tree();
+        tree.len = usize::MAX;
+        reject_snapshot(&tree, "entry count mismatch");
+    }
+
+    #[test]
+    fn checksummed_unbalanced_tree_is_rejected() {
+        let mut tree = populated_tree();
+        let root = tree.root;
+        let right = *tree.nodes[root].children.last().unwrap();
+        assert!(!tree.nodes[right].leaf());
+        // This preserves sorted keys and bounds but makes a shallow leaf.
+        tree.nodes[right].children.clear();
+        reject_snapshot(&tree, "different depths");
+    }
+
+    #[test]
+    fn overflowing_metadata_and_empty_snapshot_are_rejected() {
+        let path = std::env::temp_dir().join(format!("nutdb-invalid-meta-{}", std::process::id()));
+        let mut meta = SlottedPage::new(PageKind::Meta);
+        let mut cell = Vec::new();
+        cell.extend_from_slice(&1u64.to_le_bytes());
+        cell.extend_from_slice(&u64::MAX.to_le_bytes());
+        cell.extend_from_slice(&0u64.to_le_bytes());
+        meta.insert(&cell).unwrap();
+        fs::write(&path, meta.finish()).unwrap();
+        assert!(BTreeIndex::load(&path).is_err());
+
+        fs::write(&path, []).unwrap();
+        assert!(BTreeIndex::load(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn splits_searches_ranges_deletes_and_reopens() {

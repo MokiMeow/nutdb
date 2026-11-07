@@ -58,8 +58,7 @@ fn at_most_one_leader_per_term_across_seeded_runs() {
             [1, 2, 3]
                 .iter()
                 .filter(|id| {
-                    cluster.node(**id).term() == term
-                        && cluster.node(**id).role() == Role::Leader
+                    cluster.node(**id).term() == term && cluster.node(**id).role() == Role::Leader
                 })
                 .count(),
             1
@@ -98,8 +97,14 @@ fn stale_candidate_cannot_replace_a_leader_with_a_committed_entry() {
     cluster.replicate(1, b"majority-only".to_vec()).unwrap();
     cluster.stop(1);
 
-    assert!(!cluster.elect(3).unwrap(), "stale node must not win node 2's vote");
-    assert!(cluster.elect(2).unwrap(), "node with committed entry should win");
+    assert!(
+        !cluster.elect(3).unwrap(),
+        "stale node must not win node 2's vote"
+    );
+    assert!(
+        cluster.elect(2).unwrap(),
+        "node with committed entry should win"
+    );
     assert!(cluster
         .node(2)
         .log()
@@ -219,4 +224,156 @@ fn tcp_frames_are_length_prefixed_and_checked() {
     write_frame(&mut bytes, b"raft").unwrap();
     assert_eq!(&bytes[..4], &4u32.to_be_bytes());
     assert_eq!(read_frame(&mut Cursor::new(bytes)).unwrap(), b"raft");
+}
+
+#[test]
+fn reordered_heartbeats_and_short_batches_preserve_committed_suffix() {
+    let dir = TempDir::new("reordered-append");
+    let path = dir.0.join("node.wal");
+    let mut node = RaftNode::open(1, &path, 1).unwrap();
+    let entries = vec![
+        Entry {
+            term: 1,
+            command: b"a".to_vec(),
+        },
+        Entry {
+            term: 1,
+            command: b"b".to_vec(),
+        },
+    ];
+    let mut request = AppendEntries {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: entries.clone(),
+        leader_commit: 2,
+    };
+    assert!(node.append_entries(&request).unwrap().success);
+    request.entries.truncate(1);
+    assert!(node.append_entries(&request).unwrap().success);
+    request.entries.clear();
+    assert!(node.append_entries(&request).unwrap().success);
+    assert_eq!(node.log(), entries);
+    assert_eq!(node.commit_index(), 2);
+    assert_eq!(node.take_applied(), entries);
+    assert!(node.take_applied().is_empty());
+    drop(node);
+    assert_eq!(RaftNode::open(1, &path, 1).unwrap().log(), entries);
+}
+
+#[test]
+fn short_append_commits_only_the_prefix_it_matches() {
+    let dir = TempDir::new("matched-commit");
+    let mut node = RaftNode::open(1, dir.0.join("node.wal"), 1).unwrap();
+    let entries = vec![
+        Entry {
+            term: 1,
+            command: b"shared".to_vec(),
+        },
+        Entry {
+            term: 1,
+            command: b"orphan".to_vec(),
+        },
+    ];
+    let mut request = AppendEntries {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: entries.clone(),
+        leader_commit: 0,
+    };
+    assert!(node.append_entries(&request).unwrap().success);
+    request.term = 2;
+    request.leader_commit = 2;
+    request.entries.truncate(1);
+    let response = node.append_entries(&request).unwrap();
+    assert!(response.success);
+    assert_eq!(response.match_index, 1);
+    assert_eq!(node.log(), entries);
+    assert_eq!(node.commit_index(), 1);
+    assert_eq!(node.take_applied(), entries[..1]);
+}
+
+#[test]
+fn conflicting_committed_entries_are_rejected_without_log_mutation() {
+    let dir = TempDir::new("committed-conflict");
+    let path = dir.0.join("node.wal");
+    let mut node = RaftNode::open(1, &path, 1).unwrap();
+    let entries = vec![Entry {
+        term: 1,
+        command: b"committed".to_vec(),
+    }];
+    let mut request = AppendEntries {
+        term: 1,
+        leader_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: entries.clone(),
+        leader_commit: 1,
+    };
+    assert!(node.append_entries(&request).unwrap().success);
+    request.term = 2;
+    request.entries[0] = Entry {
+        term: 2,
+        command: b"replacement".to_vec(),
+    };
+    assert!(!node.append_entries(&request).unwrap().success);
+    assert_eq!(node.term(), 2);
+    assert_eq!(node.log(), entries);
+    assert_eq!(node.commit_index(), 1);
+    assert_eq!(node.take_applied(), entries);
+    drop(node);
+    let reopened = RaftNode::open(1, &path, 1).unwrap();
+    assert_eq!(reopened.term(), 2);
+    assert_eq!(reopened.log(), entries);
+}
+
+#[test]
+fn malformed_entry_terms_do_not_partially_append_a_batch() {
+    let dir = TempDir::new("malformed-terms");
+    let mut node = RaftNode::open(1, dir.0.join("node.wal"), 1).unwrap();
+    for terms in [[1, 0], [2, 1], [1, 3]] {
+        let request = AppendEntries {
+            term: 2,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: terms
+                .into_iter()
+                .map(|term| Entry {
+                    term,
+                    command: b"invalid-batch".to_vec(),
+                })
+                .collect(),
+            leader_commit: 2,
+        };
+        assert!(!node.append_entries(&request).unwrap().success);
+        assert!(node.log().is_empty());
+        assert_eq!(node.commit_index(), 0);
+    }
+}
+
+#[test]
+fn new_leader_heartbeat_preserves_longer_uncommitted_follower_suffix() {
+    let dir = TempDir::new("long-follower");
+    let mut cluster = RaftCluster::open(&dir.0, &[1, 2, 3], 1).unwrap();
+    assert!(cluster.elect(1).unwrap());
+    cluster.replicate(1, b"shared".to_vec()).unwrap();
+    cluster.isolate(1);
+    assert!(cluster.replicate(1, b"orphan".to_vec()).is_err());
+    assert!(cluster.elect(2).unwrap());
+    cluster.heal_all();
+    cluster.synchronize(2).unwrap();
+    assert_eq!(cluster.node(1).last_log_index(), 2);
+    assert_eq!(cluster.node(1).commit_index(), 1);
+    cluster.replicate(2, b"replacement".to_vec()).unwrap();
+    for id in [1, 2, 3] {
+        assert_eq!(
+            cluster.applied(id),
+            [b"shared".to_vec(), b"replacement".to_vec()]
+        );
+        assert_eq!(cluster.node(id).log(), cluster.node(2).log());
+    }
 }

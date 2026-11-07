@@ -10,8 +10,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("nutdb-mvcc-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nutdb-mvcc-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
@@ -157,7 +156,10 @@ fn snapshot_uses_commit_order_not_transaction_id_order() {
     older.set("late-commit", "hidden").unwrap();
     older.commit().unwrap();
 
-    assert_eq!(observer.get("first-commit").unwrap().as_deref(), Some("yes"));
+    assert_eq!(
+        observer.get("first-commit").unwrap().as_deref(),
+        Some("yes")
+    );
     assert_eq!(observer.get("late-commit").unwrap(), None);
 }
 
@@ -173,7 +175,10 @@ fn deletes_are_versioned_and_abort_leaves_no_trace() {
     let mut deleting = store.begin().unwrap();
     deleting.delete("keep-history").unwrap();
     deleting.commit().unwrap();
-    assert_eq!(old_reader.get("keep-history").unwrap().as_deref(), Some("old"));
+    assert_eq!(
+        old_reader.get("keep-history").unwrap().as_deref(),
+        Some("old")
+    );
     let current = store.begin().unwrap();
     assert_eq!(current.get("keep-history").unwrap(), None);
 
@@ -182,4 +187,38 @@ fn deletes_are_versioned_and_abort_leaves_no_trace() {
     aborted.abort().unwrap();
     let after_abort = store.begin().unwrap();
     assert_eq!(after_abort.get("never").unwrap(), None);
+}
+
+#[test]
+fn prefix_scan_seeks_to_range_and_preserves_snapshot_and_own_writes() {
+    let dir = TempDir::new("prefix-range");
+    let store = MvccStore::open(dir.wal()).unwrap();
+    let mut seed = store.begin().unwrap();
+    for key in ["", "a", "aa", "ab", "b", "é", "éa", "中", "中a", "🦀"] {
+        seed.set(key, key).unwrap();
+    }
+    seed.commit().unwrap();
+    let mut reader = store.begin().unwrap();
+    let mut later = store.begin().unwrap();
+    later.set("ac", "hidden").unwrap();
+    later.delete("aa").unwrap();
+    later.commit().unwrap();
+    reader.set("ad", "own").unwrap();
+    reader.delete("ab").unwrap();
+    assert_eq!(
+        reader.scan_prefix("a").unwrap(),
+        [
+            ("a".into(), "a".into()),
+            ("aa".into(), "aa".into()),
+            ("ad".into(), "own".into())
+        ]
+    );
+    assert_eq!(
+        reader.scan_prefix("é").unwrap(),
+        [("é".into(), "é".into()), ("éa".into(), "éa".into())]
+    );
+    assert_eq!(reader.scan_prefix("中").unwrap().len(), 2);
+    assert_eq!(reader.scan_prefix("🦀").unwrap().len(), 1);
+    assert!(reader.scan_prefix("missing").unwrap().is_empty());
+    assert_eq!(reader.scan_prefix("").unwrap().len(), 10);
 }

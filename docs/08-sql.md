@@ -19,9 +19,78 @@ The planner recognizes primary-key equality with a literal and emits
 Scan/filter operators expose `next() -> Result<Option<Row>>`; sorting
 materializes by necessity.
 
-Without `BEGIN`, each statement is one transaction. An explicit transaction
-persists across statements until `COMMIT` or `ROLLBACK`, including DDL.
-
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
 implemented, and `WHERE` retains only true. `IS NULL`, joins, aggregates, and
 secondary indexes remain future work.
+
+## Transactions and errors
+
+Without `BEGIN`, each statement is one transaction. An explicit transaction
+persists across calls to `SqlEngine::execute` until `COMMIT` or `ROLLBACK`,
+including DDL. Successful statements inside it remain uncommitted until
+`COMMIT` succeeds.
+
+Lexer/parser errors and failed data statements inside an explicit transaction
+put it into an **aborted, rollback-only state**. This includes read errors,
+duplicate primary keys, and wrong types. The same rule applies to a repeated
+`BEGIN`. The original error is returned to the caller. Subsequent statements,
+including reads, `BEGIN`, and `COMMIT`, fail with
+`sql: transaction is aborted; ROLLBACK required`.
+
+Use `ROLLBACK` to close that transaction. It discards **all**
+changes since `BEGIN`, including earlier successful statements, newly created
+tables, and any rows already modified by the failing statement. For example,
+an `UPDATE` that changes the first row but encounters a duplicate primary key
+on the second cannot later be committed. Dropping the engine without rollback
+also leaves those writes uncommitted; reopening ignores them during WAL replay.
+No on-disk record format change is needed.
+
+For a table `t` with at least two rows, execute each line in a separate call:
+
+```sql
+BEGIN;
+INSERT INTO t (id, value) VALUES (3, 'uncommitted');
+UPDATE t SET id = 9;
+COMMIT;
+ROLLBACK;
+BEGIN;
+```
+
+The `UPDATE` fails because multiple rows cannot acquire the same primary key.
+The `COMMIT` is rejected. `ROLLBACK` discards the `INSERT` and every partial
+`UPDATE` write; the next `BEGIN` starts a new transaction.
+
+Savepoints are not implemented. `COMMIT` and `ROLLBACK` with no active transaction
+return an error but do not prevent the next `BEGIN`. Storage errors from closing
+a transaction are propagated to the caller; the transaction handle is consumed
+even on failure, so a failed `COMMIT` cannot be retried on that handle.
+
+### Multiple statements in one call
+
+`execute` lexes and parses the entire source before executing any statement.
+A syntax error anywhere prevents the entire batch from running. If a transaction
+was already open, it becomes aborted even if the malformed batch started with
+`COMMIT` or `ROLLBACK`: neither command ran.
+
+After successful parsing, execution stops at the first error. Later statements
+are not attempted, even a trailing `ROLLBACK`. Thus
+`BEGIN; <failing statement>; ROLLBACK;` leaves an aborted transaction that needs
+a new call containing `ROLLBACK`. Likewise, `COMMIT; ROLLBACK;` cannot recover an
+already aborted transaction because the rejected `COMMIT` stops the batch.
+A valid batch beginning with `ROLLBACK` can then start and complete a new
+transaction.
+
+Outside an explicit transaction, a failing statement is rolled back on its own;
+previously committed statements stay committed, and the next call can run
+normally. Multiple autocommit statements in one call are **not** one atomic
+transaction. A successful explicit `COMMIT` earlier in a batch is also unaffected
+by a later execution error. Use `BEGIN` and `COMMIT` around all statements that
+must succeed or fail together.
+
+The rollback-only rule follows the transaction-error model described in
+[PostgreSQL's transaction tutorial](https://www.postgresql.org/docs/current/tutorial-transactions.html).
+Whole-batch parsing and stopping at the first execution error are also described
+in its [query-message documentation](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT).
+This is not full PostgreSQL compatibility: nutdb requires an explicit `ROLLBACK`
+after failure, rejects nested `BEGIN`, and preserves per-statement autocommit
+rather than PostgreSQL's implicit transaction for a multi-statement query.

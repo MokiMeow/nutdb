@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
+use std::ops::Bound::{Included, Unbounded};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -216,14 +217,11 @@ impl MvccStore {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>, TxnError> {
-        self.inner
-            .lock()
-            .map_err(|_| {
-                TxnError::Io(io::Error::new(
-                    io::ErrorKind::Other,
-                    "mvcc: lock poisoned",
-                ))
-            })
+        let inner = self.inner.lock().map_err(|_| {
+            TxnError::Io(io::Error::new(io::ErrorKind::Other, "mvcc: lock poisoned"))
+        })?;
+        inner.wal.ensure_healthy()?;
+        Ok(inner)
     }
 }
 
@@ -248,7 +246,15 @@ impl Transaction {
         self.ensure_open()?;
         let inner = self.store.lock()?;
         let mut rows = BTreeMap::new();
-        for key in inner.versions.keys().filter(|key| key.starts_with(prefix)) {
+        // Seek to the first possible match instead of scanning unrelated tables.
+        // Prefix matches are contiguous in BTreeMap's lexicographic ordering.
+        for (key, _) in inner
+            .versions
+            .range::<str, _>((Included(prefix), Unbounded))
+        {
+            if !key.starts_with(prefix) {
+                break;
+            }
             if let Some(value) = visible_value(&inner.versions, key, self.snapshot) {
                 rows.insert(key.clone(), value);
             }
@@ -333,7 +339,11 @@ impl Transaction {
             .encode()?,
         )?;
         inner.wal.sync()?;
-        apply_versions(&mut inner.versions, std::mem::take(&mut self.writes), timestamp);
+        apply_versions(
+            &mut inner.versions,
+            std::mem::take(&mut self.writes),
+            timestamp,
+        );
         inner.commit_ts = timestamp;
         inner.active.remove(&self.id);
         self.finished = true;
@@ -424,11 +434,26 @@ fn ensure_begun(begun: &HashMap<u64, u64>, txn: u64) -> io::Result<()> {
 
 #[derive(Debug)]
 enum TxnRecord {
-    Begin { txn: u64, snapshot: u64 },
-    Set { txn: u64, key: String, value: String },
-    Delete { txn: u64, key: String },
-    Commit { txn: u64, commit_ts: u64 },
-    Abort { txn: u64 },
+    Begin {
+        txn: u64,
+        snapshot: u64,
+    },
+    Set {
+        txn: u64,
+        key: String,
+        value: String,
+    },
+    Delete {
+        txn: u64,
+        key: String,
+    },
+    Commit {
+        txn: u64,
+        commit_ts: u64,
+    },
+    Abort {
+        txn: u64,
+    },
 }
 
 impl TxnRecord {
@@ -572,4 +597,42 @@ fn txn_to_io(error: TxnError) -> io::Error {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MvccStore;
+    use std::fs;
+
+    #[test]
+    fn uncertain_commit_blocks_all_clones_until_recovery() {
+        let path =
+            std::env::temp_dir().join(format!("nutdb-mvcc-failed-sync-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let store = MvccStore::open(&path).unwrap();
+        let clone = store.clone();
+        let mut writer = store.begin().unwrap();
+        writer.set("uncertain", "may-survive").unwrap();
+        store.inner.lock().unwrap().wal.inject_sync_failure();
+        assert!(writer.commit().is_err());
+        let bytes = fs::read(&path).unwrap();
+        assert!(clone.begin().is_err());
+        assert!(clone.get_at("uncertain", u64::MAX).is_err());
+        assert!(clone.gc().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(clone);
+        drop(store);
+
+        // Failed sync is indeterminate: this injected failure leaves a complete
+        // commit record, which recovery must apply rather than report rollback.
+        let reopened = MvccStore::open(&path).unwrap();
+        let reader = reopened.begin().unwrap();
+        assert_eq!(
+            reader.get("uncertain").unwrap().as_deref(),
+            Some("may-survive")
+        );
+        drop(reader);
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
 }

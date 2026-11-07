@@ -100,7 +100,10 @@ impl SlottedPage {
         let back = get_u16(&self.bytes, 10) as usize;
         let needed = 2usize + 2 + cell.len();
         if back.saturating_sub(front) < needed {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "page: no free space"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "page: no free space",
+            ));
         }
 
         let cell_at = back - 2 - cell.len();
@@ -115,12 +118,14 @@ impl SlottedPage {
 
     pub fn cells(&self) -> io::Result<Vec<&[u8]>> {
         let count = get_u16(&self.bytes, 6) as usize;
+        let back = get_u16(&self.bytes, 10) as usize;
         let mut cells = Vec::with_capacity(count);
+        let mut spans = Vec::with_capacity(count);
         for index in 0..count {
             let slot = HEADER_SIZE + index * 2;
             let offset = get_u16(&self.bytes, slot) as usize;
-            if offset < HEADER_SIZE || offset + 2 > PAGE_SIZE {
-                return Err(invalid("page: slot points outside page"));
+            if offset < back || offset + 2 > PAGE_SIZE {
+                return Err(invalid("page: slot points outside cell region"));
             }
             let len = get_u16(&self.bytes, offset) as usize;
             let start = offset + 2;
@@ -129,6 +134,11 @@ impl SlottedPage {
                 .filter(|end| *end <= PAGE_SIZE)
                 .ok_or_else(|| invalid("page: cell extends outside page"))?;
             cells.push(&self.bytes[start..end]);
+            spans.push((offset, end));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(invalid("page: overlapping cells"));
         }
         Ok(cells)
     }
@@ -155,7 +165,7 @@ fn invalid(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageKind, SlottedPage};
+    use super::{get_u16, put_u16, PageKind, SlottedPage};
 
     #[test]
     fn cells_round_trip_and_corruption_is_detected() {
@@ -170,5 +180,22 @@ mod tests {
         let mut corrupt = bytes;
         corrupt[100] ^= 1;
         assert!(SlottedPage::from_bytes(corrupt).is_err());
+    }
+
+    #[test]
+    fn checksummed_slots_cannot_alias_or_reference_free_space() {
+        let mut page = SlottedPage::new(PageKind::Leaf);
+        page.insert(b"alpha").unwrap();
+        page.insert(b"beta").unwrap();
+        let first_offset = get_u16(&page.bytes, 16);
+        let mut overlapping = page.clone();
+        put_u16(&mut overlapping.bytes, 18, first_offset);
+        let error = SlottedPage::from_bytes(overlapping.finish()).err().unwrap();
+        assert!(error.to_string().contains("overlapping"));
+
+        let free_offset = get_u16(&page.bytes, 10) - 2;
+        put_u16(&mut page.bytes, 16, free_offset);
+        let error = SlottedPage::from_bytes(page.finish()).err().unwrap();
+        assert!(error.to_string().contains("cell region"));
     }
 }

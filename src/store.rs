@@ -73,7 +73,10 @@ impl Store {
 
     /// Commit several mutations with one durability flush.
     pub fn apply_batch(&mut self, commands: Vec<Command>) -> io::Result<()> {
-        if commands.iter().any(|command| matches!(command, Command::Checkpoint)) {
+        if commands
+            .iter()
+            .any(|command| matches!(command, Command::Checkpoint))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "store: checkpoint is not a user mutation",
@@ -107,6 +110,7 @@ impl Store {
 
     /// Persist the current B-tree and remove the WAL prefix it supersedes.
     pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.wal.ensure_healthy()?;
         self.data
             .save(&self.page_path)
             .map_err(|error| stage_error("write page snapshot", error))?;
@@ -180,4 +184,37 @@ fn page_path(wal_path: &Path) -> PathBuf {
 
 fn stage_error(stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("store: failed to {stage}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use std::fs;
+
+    #[test]
+    fn failed_write_cannot_be_followed_by_acknowledgement_or_checkpoint() {
+        let dir =
+            std::env::temp_dir().join(format!("nutdb-store-fail-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.wal");
+        let mut store = Store::open(&path).unwrap();
+        store.set("safe", "before").unwrap();
+        store.checkpoint().unwrap();
+        let snapshot = fs::read(&store.page_path).unwrap();
+        store.wal.inject_append_failure(3);
+        assert!(store.set("uncertain", "not-visible").is_err());
+        assert_eq!(store.get("uncertain"), None);
+        assert!(store.set("later", "not-acknowledged").is_err());
+        assert!(store.checkpoint().is_err());
+        assert_eq!(fs::read(&store.page_path).unwrap(), snapshot);
+        drop(store);
+        let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get("safe"), Some("before"));
+        assert_eq!(reopened.get("uncertain"), None);
+        assert_eq!(reopened.get("later"), None);
+        reopened.set("after", "recovery").unwrap();
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -14,6 +14,8 @@
 //! The CRC covers the payload. Replay stops at the first record that is
 //! incomplete or fails its checksum — that is a *torn write* from a crash
 //! mid-append, and everything after it is untrustworthy by definition.
+//! An I/O error makes this handle fail closed: partial writes and failed syncs
+//! have indeterminate outcomes, so recovery must run before another mutation.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -27,6 +29,11 @@ const HEADER_LEN: usize = 8; // len (4) + crc (4)
 pub struct Wal {
     file: File,
     path: PathBuf,
+    failed: bool,
+    #[cfg(test)]
+    fail_append_after: Option<usize>,
+    #[cfg(test)]
+    fail_sync: bool,
 }
 
 impl Wal {
@@ -44,7 +51,21 @@ impl Wal {
             .write(true)
             .append(true)
             .open(&path)?;
-        Ok(Self { file, path })
+        // A durable inode is not enough if a crash can lose its directory
+        // entry. Sync the file and every ancestor because create_dir_all may
+        // have created more than one directory. Reopening also makes any
+        // complete records from a previously failed flush durable.
+        file.sync_all()?;
+        sync_ancestors(&path)?;
+        Ok(Self {
+            file,
+            path,
+            failed: false,
+            #[cfg(test)]
+            fail_append_after: None,
+            #[cfg(test)]
+            fail_sync: false,
+        })
     }
 
     /// Append one record and flush it to the operating system.
@@ -53,6 +74,7 @@ impl Wal {
     /// the durability guarantee. Separating the two lets a batch of writes
     /// share a single (expensive) flush.
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.ensure_healthy()?;
         let len = u32::try_from(payload.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "wal: record exceeds 4 GiB")
         })?;
@@ -65,24 +87,79 @@ impl Wal {
         record.extend_from_slice(&crc32(payload).to_le_bytes());
         record.extend_from_slice(payload);
 
-        self.file.write_all(&record)
+        #[cfg(test)]
+        if let Some(after) = self.fail_append_after.take() {
+            let result = self
+                .file
+                .write_all(&record[..after.min(record.len())])
+                .and_then(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "wal: injected append failure",
+                    ))
+                });
+            return self.observe(result);
+        }
+        let result = self.file.write_all(&record);
+        self.observe(result)
     }
 
     /// Force everything written so far to durable storage.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_all()
+        self.ensure_healthy()?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_sync) {
+            return self.observe(Err(io::Error::new(
+                io::ErrorKind::Other,
+                "wal: injected sync failure",
+            )));
+        }
+        let result = self.file.sync_all();
+        self.observe(result)
     }
 
     /// Remove every byte from the log after a durable checkpoint.
     pub fn reset(&mut self) -> io::Result<()> {
+        self.ensure_healthy()?;
         // Windows grants append handles FILE_APPEND_DATA rather than the
         // FILE_WRITE_DATA right required by SetEndOfFile, so truncate through
         // a short-lived ordinary write handle.
-        let file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.path)?;
-        file.sync_all()
+        let result = (|| {
+            let file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            file.sync_all()
+        })();
+        self.observe(result)
+    }
+
+    pub(crate) fn ensure_healthy(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "wal: previous I/O failed; close and recover before continuing",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn observe<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_append_failure(&mut self, after_bytes: usize) {
+        self.fail_append_after = Some(after_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sync_failure(&mut self) {
+        self.fail_sync = true;
     }
 
     /// Discard a torn or corrupt tail before accepting new records.
@@ -170,6 +247,28 @@ impl Wal {
     }
 }
 
+#[cfg(unix)]
+fn sync_ancestors(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut directory = parent.canonicalize()?;
+    loop {
+        File::open(&directory)?.sync_all()?;
+        if !directory.pop() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_ancestors(_path: &Path) -> io::Result<()> {
+    // std does not expose portable directory fsync on these platforms.
+    Ok(())
+}
+
 /// What a replay found.
 #[derive(Default, Debug)]
 pub struct ReplayResult {
@@ -206,4 +305,67 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<ReadO
         n if n == buf.len() => ReadOutcome::Full,
         _ => ReadOutcome::Partial,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wal;
+    use std::fs;
+    use std::io;
+
+    #[test]
+    fn partial_append_stops_writes_until_recovery_repairs_the_tail() {
+        let path = std::env::temp_dir().join(format!("nutdb-wal-partial-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(b"acknowledged").unwrap();
+        wal.sync().unwrap();
+        wal.inject_append_failure(3);
+        assert!(wal.append(b"uncertain").is_err());
+        let failed_bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            wal.append(b"must-not-ack").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(wal.sync().is_err());
+        assert!(wal.reset().is_err());
+        assert_eq!(fs::read(&path).unwrap(), failed_bytes);
+        drop(wal);
+
+        let replay = Wal::replay(&path).unwrap();
+        assert!(replay.truncated);
+        assert_eq!(replay.records, [b"acknowledged".to_vec()]);
+        Wal::truncate_path(&path, replay.valid_bytes).unwrap();
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(b"after-recovery").unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+        assert_eq!(
+            Wal::replay(&path).unwrap().records,
+            [b"acknowledged".to_vec(), b"after-recovery".to_vec()]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_sync_has_indeterminate_outcome_and_cannot_be_retried_in_place() {
+        let path = std::env::temp_dir().join(format!("nutdb-wal-sync-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(b"possibly-durable").unwrap();
+        wal.inject_sync_failure();
+        assert!(wal.sync().is_err());
+        let bytes = fs::read(&path).unwrap();
+        assert!(wal.sync().is_err());
+        assert!(wal.append(b"later").is_err());
+        assert!(wal.reset().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(wal);
+        // The failed flush is not evidence that the bytes disappeared.
+        assert_eq!(
+            Wal::replay(&path).unwrap().records,
+            [b"possibly-durable".to_vec()]
+        );
+        fs::remove_file(path).unwrap();
+    }
 }

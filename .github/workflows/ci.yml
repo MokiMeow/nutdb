@@ -6,9 +6,19 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -Dwarnings
     steps:
       - uses: actions/checkout@v6
 
@@ -16,14 +26,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cargo rustc
 
       - name: Build (warnings are failures)
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: cargo build --release
+        run: cargo build --release --offline
 
       - name: Full test suite
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: cargo test
+        run: cargo test --offline
+
+      - name: Optimized test suite
+        run: cargo test --release --offline
 
       - name: Three-process failover demo
         run: bash scripts/cluster-demo.sh

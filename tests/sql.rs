@@ -108,7 +108,9 @@ fn begin_commit_and_rollback_control_visibility() {
         .unwrap();
     assert_eq!(results[0], SqlResult::Begun);
     assert_eq!(results[2], SqlResult::RolledBack);
-    assert!(rows(&sql.execute("SELECT * FROM t;").unwrap()[0]).1.is_empty());
+    assert!(rows(&sql.execute("SELECT * FROM t;").unwrap()[0])
+        .1
+        .is_empty());
 
     let results = sql
         .execute(
@@ -118,7 +120,10 @@ fn begin_commit_and_rollback_control_visibility() {
         )
         .unwrap();
     assert_eq!(results[2], SqlResult::Committed);
-    assert_eq!(rows(&sql.execute("SELECT * FROM t;").unwrap()[0]).1.len(), 1);
+    assert_eq!(
+        rows(&sql.execute("SELECT * FROM t;").unwrap()[0]).1.len(),
+        1
+    );
 }
 
 #[test]
@@ -185,4 +190,281 @@ fn duplicate_primary_keys_and_wrong_types_are_rejected() {
     assert!(sql
         .execute("INSERT INTO t (id, name) VALUES ('wrong', 'type');")
         .is_err());
+}
+
+fn create_transaction_test_table(sql: &mut SqlEngine) {
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, value TEXT);
+         INSERT INTO t (id, value) VALUES (1, NULL);
+         INSERT INTO t (id, value) VALUES (2, 'two');",
+    )
+    .unwrap();
+}
+
+fn assert_original_rows(sql: &mut SqlEngine) {
+    let result = sql.execute("SELECT * FROM t ORDER BY id;").unwrap();
+    assert_eq!(
+        rows(&result[0]).1,
+        [
+            vec![Value::Integer(1), Value::Null],
+            vec![Value::Integer(2), Value::Text("two".into())],
+        ]
+    );
+}
+
+fn assert_requires_rollback(sql: &mut SqlEngine, statement: &str) {
+    let error = sql.execute(statement).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        error.to_string().contains("transaction is aborted"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("ROLLBACK"), "{error}");
+}
+
+#[test]
+fn failed_multi_row_statements_abort_the_whole_explicit_transaction() {
+    for (name, statement, expected_error) in [
+        (
+            "update-duplicate",
+            "UPDATE t SET id = 9;",
+            "duplicate primary key",
+        ),
+        (
+            "update-filter",
+            "UPDATE t SET value = 'changed' WHERE id = 1 OR value = 1;",
+            "cannot compare different types",
+        ),
+        (
+            "delete-filter",
+            "DELETE FROM t WHERE id = 1 OR value = 1;",
+            "cannot compare different types",
+        ),
+    ] {
+        let dir = TempDir::new(name);
+        {
+            let mut sql = SqlEngine::open(dir.wal()).unwrap();
+            create_transaction_test_table(&mut sql);
+            sql.execute(
+                "BEGIN;
+                 INSERT INTO t (id, value) VALUES (3, 'earlier write');
+                 CREATE TABLE pending (id INT PRIMARY KEY);",
+            )
+            .unwrap();
+
+            // The first row is changed before the second row triggers the error.
+            let error = sql.execute(statement).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            for blocked in [
+                "COMMIT;",
+                "COMMIT;",
+                "BEGIN;",
+                "SELECT * FROM t;",
+                "EXPLAIN SELECT * FROM t;",
+                "INSERT INTO t (id, value) VALUES (4, 'blocked');",
+                "UPDATE t SET value = 'blocked';",
+                "DELETE FROM t;",
+                "CREATE TABLE blocked (id INT PRIMARY KEY);",
+            ] {
+                assert_requires_rollback(&mut sql, blocked);
+            }
+
+            assert_eq!(sql.execute("ROLLBACK;").unwrap(), [SqlResult::RolledBack]);
+            assert_original_rows(&mut sql);
+            assert!(sql.execute("SELECT * FROM pending;").is_err());
+            assert!(sql.execute("SELECT * FROM blocked;").is_err());
+        }
+        let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+        assert_original_rows(&mut reopened);
+        assert!(reopened.execute("SELECT * FROM pending;").is_err());
+        assert!(reopened.execute("SELECT * FROM blocked;").is_err());
+        assert_eq!(
+            reopened
+                .execute("BEGIN; UPDATE t SET value = 'recovered' WHERE id = 1; COMMIT;")
+                .unwrap(),
+            [
+                SqlResult::Begun,
+                SqlResult::Affected(1),
+                SqlResult::Committed
+            ]
+        );
+        drop(reopened);
+        let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+        let result = reopened
+            .execute("SELECT value FROM t WHERE id = 1;")
+            .unwrap();
+        assert_eq!(rows(&result[0]).1, [vec![Value::Text("recovered".into())]]);
+    }
+}
+
+#[test]
+fn dropping_a_failed_transaction_never_replays_partial_writes() {
+    let dir = TempDir::new("failed-drop");
+    {
+        let mut sql = SqlEngine::open(dir.wal()).unwrap();
+        create_transaction_test_table(&mut sql);
+        sql.execute("BEGIN; INSERT INTO t (id, value) VALUES (3, 'uncommitted');")
+            .unwrap();
+        assert!(sql.execute("UPDATE t SET id = 9;").is_err());
+        assert_requires_rollback(&mut sql, "COMMIT;");
+        // Deliberately omit ROLLBACK so recovery must discard uncommitted WAL writes.
+    }
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    assert_original_rows(&mut reopened);
+}
+
+#[test]
+fn frontend_and_read_errors_also_abort_active_transactions() {
+    for (name, statement, expected_error) in [
+        ("parse", "SELECT * FORM t;", "byte 9"),
+        (
+            "lex",
+            "SELECT * FROM t WHERE value = 'oops;",
+            "unterminated",
+        ),
+        ("read", "SELECT missing FROM t;", "unknown column"),
+        ("explain", "EXPLAIN SELECT * FROM missing;", "unknown table"),
+        (
+            "ddl",
+            "CREATE TABLE t (id INT PRIMARY KEY);",
+            "already exists",
+        ),
+        (
+            "insert",
+            "INSERT INTO t (id) VALUES (1);",
+            "duplicate primary key",
+        ),
+        (
+            "type",
+            "INSERT INTO t (id, value) VALUES (4, TRUE);",
+            "wrong column type",
+        ),
+        ("nested-begin", "BEGIN;", "already active"),
+    ] {
+        let dir = TempDir::new(&format!("abort-{name}"));
+        {
+            let mut sql = SqlEngine::open(dir.wal()).unwrap();
+            create_transaction_test_table(&mut sql);
+            sql.execute("BEGIN; DELETE FROM t;").unwrap();
+            // Keep a duplicate key available for the INSERT case.
+            sql.execute("INSERT INTO t (id, value) VALUES (1, 'uncommitted');")
+                .unwrap();
+            let error = sql.execute(statement).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            assert_requires_rollback(&mut sql, "COMMIT;");
+            sql.execute("ROLLBACK;").unwrap();
+            assert_original_rows(&mut sql);
+        }
+        let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+        assert_original_rows(&mut reopened);
+    }
+}
+
+#[test]
+fn a_batch_stops_at_the_error_even_when_rollback_follows() {
+    let dir = TempDir::new("batch-abort");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    create_transaction_test_table(&mut sql);
+    let error = sql
+        .execute(
+            "BEGIN;
+             INSERT INTO t (id, value) VALUES (3, 'earlier write');
+             UPDATE t SET id = 9;
+             ROLLBACK;
+             INSERT INTO t (id, value) VALUES (4, 'not reached');",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("duplicate primary key"));
+    assert_requires_rollback(&mut sql, "COMMIT; ROLLBACK;");
+    assert_requires_rollback(&mut sql, "SELECT * FROM t;");
+    let result = sql
+        .execute("ROLLBACK; BEGIN; SELECT * FROM t; COMMIT;")
+        .unwrap();
+    assert_eq!(result[0], SqlResult::RolledBack);
+    assert_eq!(result[1], SqlResult::Begun);
+    assert_eq!(result[3], SqlResult::Committed);
+    assert_original_rows(&mut sql);
+    drop(sql);
+    assert_original_rows(&mut SqlEngine::open(dir.wal()).unwrap());
+}
+
+#[test]
+fn a_batch_is_fully_parsed_before_transaction_control_runs() {
+    let dir = TempDir::new("batch-parse");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    create_transaction_test_table(&mut sql);
+    assert!(sql
+        .execute("BEGIN; DELETE FROM t; SELECT * FORM t;")
+        .is_err());
+    // The malformed batch did not execute BEGIN or DELETE.
+    assert!(sql
+        .execute("COMMIT;")
+        .unwrap_err()
+        .to_string()
+        .contains("no active"));
+    assert_original_rows(&mut sql);
+
+    sql.execute("BEGIN; DELETE FROM t;").unwrap();
+    assert!(sql.execute("COMMIT; SELECT * FORM t;").is_err());
+    assert_requires_rollback(&mut sql, "COMMIT;");
+    // A malformed statement after ROLLBACK prevents that ROLLBACK, too.
+    assert!(sql.execute("ROLLBACK; SELECT * FORM t;").is_err());
+    assert_requires_rollback(&mut sql, "SELECT * FROM t;");
+    sql.execute("ROLLBACK;").unwrap();
+    assert_original_rows(&mut sql);
+    drop(sql);
+    assert_original_rows(&mut SqlEngine::open(dir.wal()).unwrap());
+}
+
+#[test]
+fn errors_outside_transactions_do_not_poison_the_next_transaction() {
+    let dir = TempDir::new("autocommit-recovery");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    create_transaction_test_table(&mut sql);
+    assert!(sql.execute("UPDATE t SET id = 9;").is_err());
+    assert_original_rows(&mut sql);
+    assert!(sql.execute("SELECT * FORM t;").is_err());
+    assert!(sql.execute("COMMIT;").is_err());
+    assert!(sql.execute("ROLLBACK;").is_err());
+    sql.execute("BEGIN; ROLLBACK;").unwrap();
+    assert!(sql.execute("ROLLBACK;").is_err());
+    sql.execute("BEGIN; UPDATE t SET value = 'committed' WHERE id = 1; COMMIT;")
+        .unwrap();
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let result = reopened
+        .execute("SELECT value FROM t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(rows(&result[0]).1, [vec![Value::Text("committed".into())]]);
+}
+
+#[test]
+fn errors_do_not_undo_earlier_commits_or_execute_later_statements() {
+    for (name, begin, commit) in [("autocommit", "", ""), ("explicit", "BEGIN;", "COMMIT;")] {
+        let dir = TempDir::new(&format!("batch-commit-{name}"));
+        let mut sql = SqlEngine::open(dir.wal()).unwrap();
+        create_transaction_test_table(&mut sql);
+        assert!(sql
+            .execute(&format!(
+                "{begin} INSERT INTO t (id, value) VALUES (3, 'committed'); {commit}
+                 UPDATE t SET id = 9;
+                 INSERT INTO t (id, value) VALUES (4, 'not reached');"
+            ))
+            .is_err());
+        let result = sql.execute("SELECT id FROM t ORDER BY id;").unwrap();
+        assert_eq!(
+            rows(&result[0]).1,
+            [
+                vec![Value::Integer(1)],
+                vec![Value::Integer(2)],
+                vec![Value::Integer(3)]
+            ]
+        );
+        drop(sql);
+        let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+        assert_eq!(
+            reopened.execute("SELECT id FROM t ORDER BY id;").unwrap(),
+            result
+        );
+    }
 }

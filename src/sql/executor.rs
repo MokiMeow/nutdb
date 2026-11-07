@@ -2,6 +2,9 @@
 //!
 //! Scans and filters use a pull iterator (`next() -> Result<Option<Row>>`).
 //! Sorting is the one intentionally materializing operator.
+//! Parsing or data-statement errors make an explicit transaction rollback-only.
+//! This prevents a partially applied statement from becoming durable through a
+//! later `COMMIT`.
 
 use std::cmp::Ordering;
 use std::io;
@@ -13,9 +16,7 @@ use crate::catalog::{
 };
 use crate::txn::{MvccStore, Transaction, TxnError};
 
-use super::ast::{
-    BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value,
-};
+use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
 use super::parser::parse;
 use super::plan::{plan_select, Access, Plan};
 
@@ -23,7 +24,12 @@ type Row = Vec<Value>;
 
 pub struct SqlEngine {
     store: MvccStore,
-    active: Option<Transaction>,
+    active: Option<ExplicitTransaction>,
+}
+
+struct ExplicitTransaction {
+    txn: Transaction,
+    failed: bool,
 }
 
 impl SqlEngine {
@@ -34,7 +40,22 @@ impl SqlEngine {
         })
     }
 
+    /// Parse the entire batch, then execute statements until the first error.
+    /// A parse or data-statement error in an explicit transaction requires a
+    /// separate `ROLLBACK` before any other statement (including `COMMIT`).
     pub fn execute(&mut self, source: &str) -> io::Result<Vec<SqlResult>> {
+        let result = self.execute_batch(source);
+        if result.is_err() {
+            // Both parsing and execution errors must poison the transaction:
+            // earlier statements or rows may already have appended WAL writes.
+            if let Some(active) = self.active.as_mut() {
+                active.failed = true;
+            }
+        }
+        result
+    }
+
+    fn execute_batch(&mut self, source: &str) -> io::Result<Vec<SqlResult>> {
         let statements = parse(source)?;
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
@@ -44,28 +65,36 @@ impl SqlEngine {
     }
 
     fn execute_statement(&mut self, statement: Statement) -> io::Result<SqlResult> {
+        if self.active.as_ref().is_some_and(|active| active.failed)
+            && !matches!(statement, Statement::Rollback)
+        {
+            return Err(input("sql: transaction is aborted; ROLLBACK required"));
+        }
         match statement {
             Statement::Begin => {
                 if self.active.is_some() {
                     return Err(input("sql: transaction already active"));
                 }
-                self.active = Some(self.store.begin().map_err(txn_error)?);
+                self.active = Some(ExplicitTransaction {
+                    txn: self.store.begin().map_err(txn_error)?,
+                    failed: false,
+                });
                 Ok(SqlResult::Begun)
             }
             Statement::Commit => {
-                let txn = self
+                let active = self
                     .active
                     .take()
                     .ok_or_else(|| input("sql: no active transaction"))?;
-                txn.commit().map_err(txn_error)?;
+                active.txn.commit().map_err(txn_error)?;
                 Ok(SqlResult::Committed)
             }
             Statement::Rollback => {
-                let txn = self
+                let active = self
                     .active
                     .take()
                     .ok_or_else(|| input("sql: no active transaction"))?;
-                txn.abort().map_err(txn_error)?;
+                active.txn.abort().map_err(txn_error)?;
                 Ok(SqlResult::RolledBack)
             }
             other => self.with_transaction(|txn| execute_data(txn, other)),
@@ -76,8 +105,8 @@ impl SqlEngine {
         &mut self,
         operation: impl FnOnce(&mut Transaction) -> io::Result<T>,
     ) -> io::Result<T> {
-        if let Some(txn) = self.active.as_mut() {
-            return operation(txn);
+        if let Some(active) = self.active.as_mut() {
+            return operation(&mut active.txn);
         }
         let mut txn = self.store.begin().map_err(txn_error)?;
         match operation(&mut txn) {
@@ -125,7 +154,9 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
         Statement::Delete { table, filter } => delete(txn, &table, filter),
         Statement::Explain(select) => {
             let schema = load_schema(txn, &select.table)?;
-            Ok(SqlResult::Explain(plan_select(&select, &schema).to_string()))
+            Ok(SqlResult::Explain(
+                plan_select(&select, &schema).to_string(),
+            ))
         }
         Statement::Begin | Statement::Commit | Statement::Rollback => {
             Err(input("sql: internal transaction dispatch error"))
@@ -240,11 +271,7 @@ fn update(
     Ok(SqlResult::Affected(affected))
 }
 
-fn delete(
-    txn: &mut Transaction,
-    table: &str,
-    filter: Option<Expr>,
-) -> io::Result<SqlResult> {
+fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
     let rows = all_rows(txn, &schema)?;
     let mut affected = 0;
@@ -316,7 +343,11 @@ impl RowSource for FilterSource {
 fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<String>, Vec<usize>)> {
     match projection {
         Projection::All => Ok((
-            schema.columns.iter().map(|column| column.name.clone()).collect(),
+            schema
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
             (0..schema.columns.len()).collect(),
         )),
         Projection::Columns(columns) => {

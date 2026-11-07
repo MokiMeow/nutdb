@@ -79,6 +79,30 @@ record did not become visible.
   transactions into one flush, which is how real systems get throughput
   without weakening the guarantee.
 
+Opening a WAL syncs the file before exposing recovered records. On Unix it
+also syncs the parent directory and its ancestors, including directories newly
+created for the database. A file flush alone does not persist a new filename.
+Checkpoint publication also syncs the current directory when given a bare
+relative filename. Directory fsync is not available portably through `std` on
+non-Unix systems; power-loss durability of newly created directory entries is
+not claimed there.
+
+### I/O failures are indeterminate
+
+An append can write a prefix before failing, and a failed flush does not prove
+that its bytes disappeared. After an append, sync, or reset I/O error, the WAL
+handle rejects further mutations. A store cannot checkpoint that uncertain
+state, MVCC rejects operations through every shared clone, and Raft stops
+voting, replication, and application until reopened.
+
+Close the affected store/node and recover it before resuming. A failed write or
+commit may appear after recovery if its complete record survived; it must not
+be described as definitely rolled back. Tests inject partial bytes and flush
+failures, then verify that retries cannot acknowledge new writes, checkpoints
+cannot replace snapshots, and recovery preserves the valid prefix. These are
+software fault tests, not evidence that a particular disk honors power-loss
+flush guarantees.
+
 ## Checkpoints
 
 Milestone 1 writes a complete checksummed page snapshot to a temporary file,
@@ -86,6 +110,28 @@ syncs it, and publishes it before appending a checkpoint record and truncating
 the WAL. Thus a crash during snapshot creation leaves the previous snapshot and
 full WAL intact; a crash after publication can replay the still-present log
 idempotently; and a completed checkpoint starts replay from an empty WAL.
+
+### Snapshot validation
+
+Page CRCs establish byte integrity, not that the pages form a valid B-tree.
+Before exposing a snapshot, recovery walks its page graph iteratively and
+checks unique ownership, reachability, node occupancy, strictly ordered keys,
+child key bounds, equal leaf depths, and the declared entry count. Cycles,
+shared children, orphan pages, invalid counts, and misplaced keys return
+`InvalidData`, rather than entering recursive lookup code or allocating from
+an unchecked declared entry count. An existing zero-byte snapshot is invalid;
+only an absent snapshot means a new store. A valid empty store still has its
+metadata and empty root pages.
+
+The record and page formats are unchanged. Existing snapshots produced by
+NutDB remain readable; checksummed but structurally invalid files no longer
+load. Tests create malformed graphs with valid CRCs so that checksum rejection
+cannot accidentally stand in for structural validation. The invariants align
+with the B-tree ownership, ordering, and balanced-depth properties described in
+[SQLite's file-format documentation, section 1.6](https://www.sqlite.org/fileformat.html#b_tree_pages),
+adapted to NutDB's classic B-tree rather than SQLite's table/index layouts.
+Slotted pages also reject overlapping cells and offsets into the free-space
+region, even when their CRC is valid.
 
 ## Where this goes next
 

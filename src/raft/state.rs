@@ -3,15 +3,15 @@
 //! `current_term`, `voted_for`, and the log are serialized as a complete
 //! checksummed WAL record before a vote is granted or an AppendEntries success
 //! is returned. Volatile commit/apply indices are reconstructed by the leader.
+//! A persistence error stops all protocol participation until the node is
+//! dropped and reopened, since memory and durable storage may disagree.
 
 use std::io;
 use std::path::Path;
 
 use crate::wal::{ReplayResult, Wal};
 
-use super::rpc::{
-    AppendEntries, AppendResponse, Entry, RequestVote, VoteResponse,
-};
+use super::rpc::{AppendEntries, AppendResponse, Entry, RequestVote, VoteResponse};
 
 const STATE_TAG: u8 = 0x52;
 const STATE_VERSION: u8 = 1;
@@ -34,6 +34,7 @@ pub struct RaftNode {
     role: Role,
     leader_id: Option<u64>,
     election_timeout_ms: u64,
+    persistence_failed: bool,
 }
 
 impl RaftNode {
@@ -51,9 +52,15 @@ impl RaftNode {
         if truncated {
             Wal::truncate_path(path, valid_bytes)?;
         }
+        let mut wal = Wal::open(path)?;
+        // Reopen may follow an I/O error without a machine crash: complete
+        // records can still exist only in the OS cache after a failed sync.
+        // Flush recovered state before an unchanged RPC can acknowledge it
+        // without calling persist (for example, a repeated vote request).
+        wal.sync()?;
         Ok(Self {
             id,
-            wal: Wal::open(path)?,
+            wal,
             current_term: state.current_term,
             voted_for: state.voted_for,
             log: state.log,
@@ -62,6 +69,7 @@ impl RaftNode {
             role: Role::Follower,
             leader_id: None,
             election_timeout_ms: 150 + mix(seed ^ id) % 151,
+            persistence_failed: false,
         })
     }
 
@@ -102,6 +110,7 @@ impl RaftNode {
     }
 
     pub fn start_election(&mut self) -> io::Result<RequestVote> {
+        self.ensure_healthy()?;
         self.current_term = self
             .current_term
             .checked_add(1)
@@ -119,11 +128,15 @@ impl RaftNode {
     }
 
     pub fn become_leader(&mut self) {
+        if self.persistence_failed {
+            return;
+        }
         self.role = Role::Leader;
         self.leader_id = Some(self.id);
     }
 
     pub fn observe_term(&mut self, term: u64) -> io::Result<()> {
+        self.ensure_healthy()?;
         if term > self.current_term {
             self.current_term = term;
             self.voted_for = None;
@@ -135,6 +148,7 @@ impl RaftNode {
     }
 
     pub fn request_vote(&mut self, request: &RequestVote) -> io::Result<VoteResponse> {
+        self.ensure_healthy()?;
         if request.term < self.current_term {
             return Ok(VoteResponse {
                 term: self.current_term,
@@ -167,6 +181,7 @@ impl RaftNode {
     }
 
     pub fn append_entries(&mut self, request: &AppendEntries) -> io::Result<AppendResponse> {
+        self.ensure_healthy()?;
         if request.term < self.current_term {
             return Ok(AppendResponse {
                 term: self.current_term,
@@ -186,8 +201,7 @@ impl RaftNode {
 
         if request.prev_log_index > self.last_log_index()
             || (request.prev_log_index > 0
-                && self.log[(request.prev_log_index - 1) as usize].term
-                    != request.prev_log_term)
+                && self.log[(request.prev_log_index - 1) as usize].term != request.prev_log_term)
         {
             if persistent_changed {
                 self.persist()?;
@@ -199,12 +213,45 @@ impl RaftNode {
             });
         }
 
-        let mut index = request.prev_log_index as usize;
+        let start = request.prev_log_index as usize;
+        // Check the whole request before touching the log: a malformed batch
+        // must not partially overwrite durable, especially committed, state.
+        let mut previous_term = request.prev_log_term;
+        let malformed = (request.prev_log_index == 0 && request.prev_log_term != 0)
+            || request.entries.iter().any(|entry| {
+                let invalid =
+                    entry.term == 0 || entry.term < previous_term || entry.term > request.term;
+                previous_term = entry.term;
+                invalid
+            });
+        let committed_conflict = request
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(offset, incoming)| {
+                let index = start + offset;
+                index < self.commit_index as usize
+                    && self
+                        .log
+                        .get(index)
+                        .map(|entry| entry != incoming)
+                        .unwrap_or(false)
+            });
+        if malformed || committed_conflict {
+            if persistent_changed {
+                self.persist()?;
+            }
+            return Ok(AppendResponse {
+                term: self.current_term,
+                success: false,
+                match_index: self.last_log_index(),
+            });
+        }
+
+        let mut index = start;
         for incoming in &request.entries {
             if index < self.log.len() {
-                if self.log[index].term != incoming.term
-                    || self.log[index].command != incoming.command
-                {
+                if self.log[index] != *incoming {
                     self.log.truncate(index);
                     self.log.push(incoming.clone());
                     persistent_changed = true;
@@ -215,16 +262,16 @@ impl RaftNode {
             }
             index += 1;
         }
-        if self.log.len() > index {
-            self.log.truncate(index);
-            persistent_changed = true;
-        }
+        // Figure 2 deletes a suffix only at a conflicting entry. An empty or
+        // reordered shorter request says nothing about entries after its end.
         if persistent_changed {
             self.persist()?;
         }
 
         if request.leader_commit > self.commit_index {
-            self.commit_index = request.leader_commit.min(self.last_log_index());
+            self.commit_index = self
+                .commit_index
+                .max(request.leader_commit.min(index as u64));
         }
         Ok(AppendResponse {
             term: self.current_term,
@@ -234,6 +281,7 @@ impl RaftNode {
     }
 
     pub fn append_as_leader(&mut self, command: Vec<u8>) -> io::Result<u64> {
+        self.ensure_healthy()?;
         if self.role != Role::Leader {
             return Err(io::Error::new(io::ErrorKind::Other, "raft: not leader"));
         }
@@ -246,7 +294,7 @@ impl RaftNode {
     }
 
     pub fn advance_commit(&mut self, replicated: &[u64]) -> u64 {
-        if self.role != Role::Leader {
+        if self.persistence_failed || self.role != Role::Leader {
             return self.commit_index;
         }
         for candidate in (self.commit_index + 1..=self.last_log_index()).rev() {
@@ -265,6 +313,9 @@ impl RaftNode {
     }
 
     pub fn take_applied(&mut self) -> Vec<Entry> {
+        if self.persistence_failed {
+            return Vec::new();
+        }
         let mut applied = Vec::new();
         while self.last_applied < self.commit_index {
             applied.push(self.log[self.last_applied as usize].clone());
@@ -273,7 +324,30 @@ impl RaftNode {
         applied
     }
 
+    fn ensure_healthy(&self) -> io::Result<()> {
+        if self.persistence_failed {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "raft: persistence failed; reopen node before participating",
+            ));
+        }
+        Ok(())
+    }
+
     fn persist(&mut self) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let result = self.persist_state();
+        if result.is_err() {
+            // Rolling back only memory is insufficient: append or fsync may
+            // have partially succeeded. Never acknowledge or apply that state.
+            self.persistence_failed = true;
+            self.role = Role::Follower;
+            self.leader_id = None;
+        }
+        result
+    }
+
+    fn persist_state(&mut self) -> io::Result<()> {
         let state = PersistentState {
             current_term: self.current_term,
             voted_for: self.voted_for,
@@ -293,8 +367,8 @@ struct PersistentState {
 
 impl PersistentState {
     fn encode(&self) -> io::Result<Vec<u8>> {
-        let count = u32::try_from(self.log.len())
-            .map_err(|_| invalid("raft: log too large to encode"))?;
+        let count =
+            u32::try_from(self.log.len()).map_err(|_| invalid("raft: log too large to encode"))?;
         let mut out = vec![STATE_TAG, STATE_VERSION];
         put_u64(&mut out, self.current_term);
         match self.voted_for {
@@ -409,4 +483,152 @@ fn mix(mut value: u64) -> u64 {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersistFault {
+    PartialWrite,
+    Sync,
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempPath(PathBuf);
+
+    impl TempPath {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "nutdb-raft-io-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn inject_fault(node: &mut RaftNode, fault: PersistFault) {
+        match fault {
+            PersistFault::PartialWrite => node.wal.inject_append_failure(3),
+            PersistFault::Sync => node.wal.inject_sync_failure(),
+        }
+    }
+
+    fn vote() -> RequestVote {
+        RequestVote {
+            term: 2,
+            candidate_id: 2,
+            last_log_index: 1,
+            last_log_term: 2,
+        }
+    }
+
+    fn append() -> AppendEntries {
+        AppendEntries {
+            term: 2,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![Entry {
+                term: 2,
+                command: b"uncertain".to_vec(),
+            }],
+            leader_commit: 1,
+        }
+    }
+
+    fn assert_stopped(node: &mut RaftNode) {
+        let bytes = fs::read(node.wal.path()).unwrap();
+        let term = node.term();
+        let commit = node.commit_index();
+        assert!(node.request_vote(&vote()).is_err());
+        assert!(node.append_entries(&append()).is_err());
+        assert!(node.start_election().is_err());
+        assert!(node.observe_term(term + 1).is_err());
+        assert!(node.append_as_leader(b"later".to_vec()).is_err());
+        node.become_leader();
+        assert_eq!(node.role(), Role::Follower);
+        assert_eq!(node.advance_commit(&[u64::MAX, u64::MAX]), commit);
+        assert!(node.take_applied().is_empty());
+        assert_eq!(node.term(), term);
+        assert_eq!(fs::read(node.wal.path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_vote_cannot_be_granted_on_identical_retry() {
+        for fault in [PersistFault::PartialWrite, PersistFault::Sync] {
+            let dir = TempPath::new();
+            let path = dir.0.join("node.wal");
+            let mut node = RaftNode::open(1, &path, 1).unwrap();
+            node.observe_term(1).unwrap();
+            inject_fault(&mut node, fault);
+            assert!(node.request_vote(&vote()).is_err());
+            assert_stopped(&mut node);
+            drop(node);
+            let mut reopened = RaftNode::open(1, &path, 1).unwrap();
+            assert!(reopened.request_vote(&vote()).unwrap().granted);
+            drop(reopened);
+            assert_eq!(RaftNode::open(1, &path, 1).unwrap().voted_for(), Some(2));
+        }
+    }
+
+    #[test]
+    fn failed_append_cannot_be_acknowledged_or_applied_on_retry() {
+        for fault in [PersistFault::PartialWrite, PersistFault::Sync] {
+            let dir = TempPath::new();
+            let path = dir.0.join("node.wal");
+            let mut node = RaftNode::open(1, &path, 1).unwrap();
+            node.observe_term(1).unwrap();
+            let durable_bytes = node.wal.size().unwrap();
+            inject_fault(&mut node, fault);
+            assert!(node.append_entries(&append()).is_err());
+            assert_eq!(node.commit_index(), 0);
+            assert_stopped(&mut node);
+            drop(node);
+            if fault == PersistFault::Sync {
+                // Model loss of the unsynchronized record during a crash.
+                let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(durable_bytes).unwrap();
+                file.sync_all().unwrap();
+            }
+            let mut reopened = RaftNode::open(1, &path, 1).unwrap();
+            assert!(reopened.log().is_empty());
+            assert!(reopened.append_entries(&append()).unwrap().success);
+            assert_eq!(reopened.take_applied(), append().entries);
+        }
+    }
+
+    #[test]
+    fn failed_local_election_term_and_leader_append_stop_participation() {
+        for operation in 0..3 {
+            for fault in [PersistFault::PartialWrite, PersistFault::Sync] {
+                let dir = TempPath::new();
+                let mut node = RaftNode::open(1, dir.0.join("node.wal"), 1).unwrap();
+                node.start_election().unwrap();
+                node.become_leader();
+                inject_fault(&mut node, fault);
+                let result = match operation {
+                    0 => node.start_election().map(|_| ()),
+                    1 => node.observe_term(2),
+                    _ => node.append_as_leader(b"uncertain".to_vec()).map(|_| ()),
+                };
+                assert!(result.is_err());
+                assert_stopped(&mut node);
+            }
+        }
+    }
 }

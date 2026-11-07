@@ -93,7 +93,12 @@ impl ClusterClient {
         for _ in 0..self.attempts {
             let ids: Vec<u64> = preferred
                 .into_iter()
-                .chain(self.nodes.keys().copied().filter(|id| Some(*id) != preferred))
+                .chain(
+                    self.nodes
+                        .keys()
+                        .copied()
+                        .filter(|id| Some(*id) != preferred),
+                )
                 .collect();
             for id in ids {
                 let Ok(response) = request_peer(self.nodes[&id], request) else {
@@ -105,6 +110,12 @@ impl ClusterClient {
                 }
                 if response.starts_with("RETRY ") {
                     continue;
+                }
+                if let Some(message) = response.strip_prefix("ERROR ") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        message.to_owned(),
+                    ));
                 }
                 return Ok(response);
             }
