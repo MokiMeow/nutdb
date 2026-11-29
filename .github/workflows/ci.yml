@@ -19,25 +19,26 @@ jobs:
     timeout-minutes: 15
     env:
       RUSTFLAGS: -Dwarnings
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Install Rust
-        run: sudo apt-get update && sudo apt-get install -y cargo rustc
+        run: rustup toolchain install stable --profile minimal
 
       - name: Build (warnings are failures)
-        run: cargo build --release --offline
+        run: cargo build --release --locked --offline
 
       - name: Full test suite
-        run: cargo test --offline
+        run: cargo test --locked --offline
 
       - name: Optimized test suite
-        run: cargo test --release --offline
+        run: cargo test --release --locked --offline
 
       - name: Three-process failover demo
         run: bash scripts/cluster-demo.sh
 
       - name: Benchmark smoke test
-        run: cargo run --release -- bench
+        run: cargo run --release --locked --offline -- bench
