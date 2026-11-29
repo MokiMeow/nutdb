@@ -243,37 +243,59 @@ impl Transaction {
     }
 
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, TxnError> {
+        let mut rows = Vec::new();
+        self.visit_prefix(prefix, |key, value| {
+            rows.push((key.to_owned(), value.to_owned()));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Visit visible rows in key order. The visitor runs under the store lock
+    /// and must not call back into the store.
+    pub(crate) fn visit_prefix(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+    ) -> Result<(), TxnError> {
         self.ensure_open()?;
         let inner = self.store.lock()?;
-        let mut rows = BTreeMap::new();
-        // Seek to the first possible match instead of scanning unrelated tables.
-        // Prefix matches are contiguous in BTreeMap's lexicographic ordering.
-        for (key, _) in inner
+        let bounds = (Included(prefix), Unbounded);
+        let committed = inner
             .versions
-            .range::<str, _>((Included(prefix), Unbounded))
-        {
-            if !key.starts_with(prefix) {
-                break;
-            }
-            if let Some(value) = visible_value(&inner.versions, key, self.snapshot) {
-                rows.insert(key.clone(), value);
-            }
-        }
-        drop(inner);
-        for (key, value) in self.writes.range(prefix.to_owned()..) {
-            if !key.starts_with(prefix) {
-                break;
-            }
-            match value {
-                Some(value) => {
-                    rows.insert(key.clone(), value.clone());
-                }
-                None => {
-                    rows.remove(key);
+            .range::<str, _>(bounds)
+            .take_while(|(key, _)| key.starts_with(prefix));
+        let mut writes = self
+            .writes
+            .range::<str, _>(bounds)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .peekable();
+
+        // A private write, including a tombstone, replaces the snapshot value.
+        for (key, chain) in committed {
+            while let Some((write_key, value)) = writes.next_if(|(write_key, _)| *write_key < key) {
+                if let Some(value) = value {
+                    visit(write_key, value)?;
                 }
             }
+            let value = match writes.next_if(|(write_key, _)| *write_key == key) {
+                Some((_, value)) => value.as_ref(),
+                None => chain
+                    .iter()
+                    .rev()
+                    .find(|version| version.visible_at(self.snapshot))
+                    .map(|version| &version.value),
+            };
+            if let Some(value) = value {
+                visit(key, value)?;
+            }
         }
-        Ok(rows.into_iter().collect())
+        for (key, value) in writes {
+            if let Some(value) = value {
+                visit(key, value)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set(

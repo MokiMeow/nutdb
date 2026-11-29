@@ -16,8 +16,14 @@ primary value also forms the row key.
 
 The planner recognizes primary-key equality with a literal and emits
 `IndexLookup`; other predicates use `Scan`. Filter precedes projection.
-Scan/filter operators expose `next() -> Result<Option<Row>>`; sorting
-materializes by necessity.
+Scan/filter operators expose `next() -> Result<Option<Row>>`. A full sort
+materializes its input. For `ORDER BY ... LIMIT`, `EXPLAIN` reports `TopN`.
+The executor feeds rows directly from the MVCC snapshot into a max-heap that
+keeps at most the requested number of rows. Ties retain scan order, and NULLs
+sort first in ascending order and last in descending order. The scan still
+visits every candidate so a filter error cannot disappear behind a limit.
+This follows the bounded-heap approach in
+[PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
 
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
 implemented, and `WHERE` retains only true. `IS NULL`, joins, aggregates, and

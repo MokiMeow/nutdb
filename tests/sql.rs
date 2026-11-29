@@ -34,6 +34,59 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn top_n_matches_a_stable_full_sort_with_private_writes_and_nulls() {
+    let dir = TempDir::new("top-n");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE scores (id INT PRIMARY KEY, score INT);
+         INSERT INTO scores (id, score) VALUES (1, 9);
+         INSERT INTO scores (id, score) VALUES (2, 9);
+         INSERT INTO scores (id, score) VALUES (3, NULL);
+         INSERT INTO scores (id, score) VALUES (4, 7);
+         BEGIN;
+         DELETE FROM scores WHERE id = 1;
+         UPDATE scores SET score = 9 WHERE id = 4;
+         INSERT INTO scores (id, score) VALUES (0, 9);
+         INSERT INTO scores (id, score) VALUES (5, -1);",
+    )
+    .unwrap();
+
+    for direction in ["ASC", "DESC"] {
+        let query = format!("SELECT id FROM scores WHERE id >= 0 ORDER BY score {direction}");
+        let full = sql.execute(&format!("{query};")).unwrap();
+        let expected = if direction == "ASC" {
+            vec![3, 5, 0, 2, 4]
+        } else {
+            vec![0, 2, 4, 5, 3]
+        };
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|id| vec![Value::Integer(id)])
+            .collect();
+        assert_eq!(rows(&full[0]).1, expected);
+        for limit in [0, 1, 2, 4, 10] {
+            let limited = sql.execute(&format!("{query} LIMIT {limit};")).unwrap();
+            assert_eq!(rows(&limited[0]).1, &expected[..limit.min(expected.len())]);
+        }
+    }
+    let result = sql
+        .execute(
+            "EXPLAIN SELECT id FROM scores WHERE id = 4 ORDER BY score DESC LIMIT 1;
+             SELECT id FROM scores WHERE id = 4 ORDER BY score DESC LIMIT 1;",
+        )
+        .unwrap();
+    assert_eq!(
+        result[0],
+        SqlResult::Explain(
+            "IndexLookup(table=SCORES, primary_key=4) -> Filter -> TopN(SCORE DESC, limit=1) -> Project"
+                .to_owned()
+        )
+    );
+    assert_eq!(rows(&result[1]).1, &[vec![Value::Integer(4)]]);
+    sql.execute("ROLLBACK;").unwrap();
+}
+
+#[test]
 fn create_insert_select_order_limit_update_delete_and_reopen() {
     let dir = TempDir::new("end-to-end");
     let path = dir.wal();

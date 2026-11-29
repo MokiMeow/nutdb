@@ -6,6 +6,11 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Bounded TopN sorting for `ORDER BY ... LIMIT`, visible in `EXPLAIN` and
+  fed directly by the ordered MVCC scan.
+
 ### Fixed
 - Preserve Raft log suffixes on delayed heartbeats and short matching batches;
   advance commit only through the request's matched prefix, reject committed

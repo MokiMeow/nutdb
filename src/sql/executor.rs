@@ -1,12 +1,14 @@
 //! SQL execution over [`crate::txn::MvccStore`].
 //!
 //! Scans and filters use a pull iterator (`next() -> Result<Option<Row>>`).
-//! Sorting is the one intentionally materializing operator.
+//! Full sorts materialize their input. A sort with LIMIT keeps a bounded heap
+//! fed directly by the MVCC scan.
 //! Parsing or data-statement errors make an explicit transaction rollback-only.
 //! This prevents a partially applied statement from becoming durable through a
 //! later `COMMIT`.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::io;
 use std::path::Path;
 
@@ -198,6 +200,13 @@ fn insert(
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     let schema = load_schema(txn, &select.table)?;
     let plan = plan_select(select, &schema);
+    if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
+        let index = schema
+            .column_index(column)
+            .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))?;
+        let materialized = top_rows(txn, &schema, &plan, index, *ascending, limit)?;
+        return project_rows(&schema, &select.projection, materialized);
+    }
     let rows = access_rows(txn, &schema, &plan)?;
     let mut source: Box<dyn RowSource> = Box::new(VecSource {
         rows: rows.into_iter(),
@@ -230,12 +239,75 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
         materialized.truncate(limit);
     }
 
-    let (columns, indexes) = projection(&schema, &select.projection)?;
+    project_rows(&schema, &select.projection, materialized)
+}
+
+fn project_rows(
+    schema: &Schema,
+    columns: &Projection,
+    materialized: Vec<Row>,
+) -> io::Result<SqlResult> {
+    let (columns, indexes) = projection(schema, columns)?;
     let rows = materialized
         .into_iter()
         .map(|row| indexes.iter().map(|index| row[*index].clone()).collect())
         .collect();
     Ok(SqlResult::Rows { columns, rows })
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Ascending(Value),
+    Descending(Reverse<Value>),
+}
+
+fn top_rows(
+    txn: &Transaction,
+    schema: &Schema,
+    plan: &Plan,
+    index: usize,
+    ascending: bool,
+    limit: usize,
+) -> io::Result<Vec<Row>> {
+    let mut heap = BinaryHeap::new();
+    let mut ordinal = 0;
+    let mut consider = |row: Row| -> io::Result<()> {
+        if !matches_filter(plan.select.filter.as_ref(), &row, schema)? || limit == 0 {
+            return Ok(());
+        }
+        let key = row[index].clone();
+        let key = if ascending {
+            SortKey::Ascending(key)
+        } else {
+            SortKey::Descending(Reverse(key))
+        };
+        // The scan ordinal preserves the full sort's stable ordering of ties.
+        let candidate = (key, ordinal, row);
+        ordinal += 1;
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if candidate < *worst {
+                *worst = candidate;
+            }
+        }
+        Ok(())
+    };
+    if matches!(plan.access, Access::FullScan) {
+        txn.visit_prefix(&row_prefix(&schema.name), |_, encoded| {
+            consider(decode_row(encoded, schema)?)
+        })
+        .map_err(txn_error)?;
+    } else {
+        for row in access_rows(txn, schema, plan)? {
+            consider(row)?;
+        }
+    }
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, row)| row)
+        .collect())
 }
 
 fn update(

@@ -61,13 +61,18 @@ impl fmt::Display for Plan {
         if self.select.filter.is_some() {
             write!(formatter, " -> Filter")?;
         }
+        if let (Some((column, ascending)), Some(limit)) = (&self.select.order_by, self.select.limit)
+        {
+            let direction = if *ascending { "ASC" } else { "DESC" };
+            return write!(
+                formatter,
+                " -> TopN({column} {direction}, limit={limit}) -> Project"
+            );
+        }
         write!(formatter, " -> Project")?;
         if let Some((column, ascending)) = &self.select.order_by {
-            write!(
-                formatter,
-                " -> Sort({column} {})",
-                if *ascending { "ASC" } else { "DESC" }
-            )?;
+            let direction = if *ascending { "ASC" } else { "DESC" };
+            write!(formatter, " -> Sort({column} {direction})")?;
         }
         if let Some(limit) = self.select.limit {
             write!(formatter, " -> Limit({limit})")?;
