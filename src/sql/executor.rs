@@ -22,7 +22,7 @@ use super::aggregate::GroupedQuery;
 use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
 use super::join::HashJoin;
 use super::parser::parse;
-use super::plan::{plan_select, Access, Plan};
+use super::plan::{plan_access, plan_select, Access, Plan};
 
 type Row = Vec<Value>;
 
@@ -199,6 +199,7 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
                 plan_select(&select, &schema).to_string(),
             ))
         }
+        Statement::ExplainMutation(mutation) => explain_mutation(txn, *mutation),
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
@@ -206,6 +207,28 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
         | Statement::RollbackTo(_)
         | Statement::Release(_) => Err(input("sql: internal transaction dispatch error")),
     }
+}
+
+fn explain_mutation(txn: &Transaction, mutation: Statement) -> io::Result<SqlResult> {
+    let (schema, filter, operation) = match mutation {
+        Statement::Update {
+            table,
+            assignments,
+            filter,
+        } => {
+            let schema = load_schema(txn, &table)?;
+            bind_assignments(assignments, &schema)?;
+            (schema, filter, "Update")
+        }
+        Statement::Delete { table, filter } => (load_schema(txn, &table)?, filter, "Delete"),
+        _ => return Err(input("sql: EXPLAIN mutation requires UPDATE or DELETE")),
+    };
+    let access = mutation_access(filter.as_ref(), &schema)?;
+    let scan = access.describe(&schema.name);
+    let filter_stage = if filter.is_some() { " -> Filter" } else { "" };
+    Ok(SqlResult::Explain(format!(
+        "{scan}{filter_stage} -> {operation}"
+    )))
 }
 
 fn insert(
@@ -358,23 +381,39 @@ fn visit_matching_rows(
     plan: &Plan,
     mut visit: impl FnMut(Row) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut consider = |row: Row| {
+    visit_accessed_rows(txn, schema, &plan.access, |_, encoded| {
+        let row = decode_row(encoded, schema)?;
         if matches_filter(plan.select.filter.as_ref(), &row, schema)? {
             visit(row)?;
         }
         Ok(())
-    };
-    if matches!(plan.access, Access::FullScan) {
-        txn.visit_prefix(&row_prefix(&schema.name), |_, encoded| {
-            consider(decode_row(encoded, schema)?)
+    })
+}
+
+fn bind_assignments(
+    assignments: Vec<(String, Value)>,
+    schema: &Schema,
+) -> io::Result<Vec<(usize, Value)>> {
+    assignments
+        .into_iter()
+        .map(|(column, value)| {
+            let index = require_column(schema, &column)?;
+            check_type(&value, &schema.columns[index].data_type)?;
+            Ok((index, value))
         })
-        .map_err(txn_error)?;
-    } else {
-        for row in access_rows(txn, schema, plan)? {
-            consider(row)?;
+        .collect()
+}
+
+fn mutation_access(filter: Option<&Expr>, schema: &Schema) -> io::Result<Access> {
+    validate_filter(filter, schema)?;
+    let access = plan_access(filter, schema);
+    if let Access::PrimaryKey(value) = &access {
+        // The scan retains the original comparison diagnostic on visible rows.
+        if check_type(value, &schema.columns[schema.primary_index()].data_type).is_err() {
+            return Ok(Access::FullScan);
         }
     }
-    Ok(())
+    Ok(access)
 }
 
 fn update(
@@ -384,18 +423,11 @@ fn update(
     filter: Option<Expr>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    let assignments = assignments
-        .into_iter()
-        .map(|(column, value)| {
-            let index = require_column(&schema, &column)?;
-            check_type(&value, &schema.columns[index].data_type)?;
-            Ok((index, value))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    validate_filter(filter.as_ref(), &schema)?;
+    let assignments = bind_assignments(assignments, &schema)?;
+    let access = mutation_access(filter.as_ref(), &schema)?;
     let mut changes = Vec::new();
     let mut new_keys = HashSet::new();
-    txn.visit_prefix(&row_prefix(&schema.name), |old_key, encoded| {
+    visit_accessed_rows(txn, &schema, &access, |old_key, encoded| {
         let mut row = decode_row(encoded, &schema)?;
         if !matches_filter(filter.as_ref(), &row, &schema)? {
             return Ok(());
@@ -409,8 +441,7 @@ fn update(
         }
         changes.push((old_key.to_owned(), new_key, row));
         Ok(())
-    })
-    .map_err(txn_error)?;
+    })?;
     for key in &new_keys {
         if txn.get(key).map_err(txn_error)?.is_some() {
             return Err(input("sql: duplicate primary key"));
@@ -429,16 +460,15 @@ fn update(
 
 fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    validate_filter(filter.as_ref(), &schema)?;
+    let access = mutation_access(filter.as_ref(), &schema)?;
     let mut keys = Vec::new();
-    txn.visit_prefix(&row_prefix(&schema.name), |key, encoded| {
+    visit_accessed_rows(txn, &schema, &access, |key, encoded| {
         let row = decode_row(encoded, &schema)?;
         if matches_filter(filter.as_ref(), &row, &schema)? {
             keys.push(key.to_owned());
         }
         Ok(())
-    })
-    .map_err(txn_error)?;
+    })?;
     let affected = keys.len();
     for key in keys {
         txn.delete(key).map_err(txn_error)?;
@@ -446,29 +476,25 @@ fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Resul
     Ok(SqlResult::Affected(affected))
 }
 
-fn access_rows(txn: &Transaction, schema: &Schema, plan: &Plan) -> io::Result<Vec<Row>> {
-    match &plan.access {
-        Access::FullScan => Ok(all_rows(txn, schema)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect()),
-        Access::PrimaryKey(value) if *value == Value::Null => Ok(Vec::new()),
+fn visit_accessed_rows(
+    txn: &Transaction,
+    schema: &Schema,
+    access: &Access,
+    mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    match access {
+        Access::FullScan => txn
+            .visit_prefix(&row_prefix(&schema.name), visit)
+            .map_err(txn_error),
+        Access::PrimaryKey(value) if *value == Value::Null => Ok(()),
         Access::PrimaryKey(value) => {
             let key = row_key_for_primary(schema, value)?;
-            match txn.get(&key).map_err(txn_error)? {
-                Some(encoded) => Ok(vec![decode_row(&encoded, schema)?]),
-                None => Ok(Vec::new()),
+            if let Some(encoded) = txn.get(&key).map_err(txn_error)? {
+                visit(&key, &encoded)?;
             }
+            Ok(())
         }
     }
-}
-
-fn all_rows(txn: &Transaction, schema: &Schema) -> io::Result<Vec<(String, Row)>> {
-    txn.scan_prefix(&row_prefix(&schema.name))
-        .map_err(txn_error)?
-        .into_iter()
-        .map(|(key, encoded)| Ok((key, decode_row(&encoded, schema)?)))
-        .collect()
 }
 
 fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<String>, Vec<usize>)> {

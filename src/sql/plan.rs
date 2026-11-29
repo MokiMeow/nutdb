@@ -19,17 +19,18 @@ pub struct Plan {
 }
 
 pub fn plan_select(select: &Select, schema: &Schema) -> Plan {
-    let primary = &schema.columns[schema.primary_index()].name;
-    let access = select
-        .filter
-        .as_ref()
-        .and_then(|expr| primary_equality(expr, primary))
-        .map(Access::PrimaryKey)
-        .unwrap_or(Access::FullScan);
     Plan {
-        access,
+        access: plan_access(select.filter.as_ref(), schema),
         select: select.clone(),
     }
+}
+
+pub(super) fn plan_access(filter: Option<&Expr>, schema: &Schema) -> Access {
+    let primary = &schema.columns[schema.primary_index()].name;
+    filter
+        .and_then(|expr| primary_equality(expr, primary))
+        .map(Access::PrimaryKey)
+        .unwrap_or(Access::FullScan)
 }
 
 fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
@@ -50,15 +51,17 @@ fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
 
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.access {
-            Access::FullScan => write!(formatter, "Scan(table={})", self.select.table)?,
-            Access::PrimaryKey(value) => write!(
-                formatter,
-                "IndexLookup(table={}, primary_key={value})",
-                self.select.table
-            )?,
-        }
+        write!(formatter, "{}", self.access.describe(&self.select.table))?;
         format_select_tail(&self.select, formatter)
+    }
+}
+
+impl Access {
+    pub(super) fn describe(&self, table: &str) -> String {
+        match self {
+            Self::FullScan => format!("Scan(table={table})"),
+            Self::PrimaryKey(value) => format!("IndexLookup(table={table}, primary_key={value})"),
+        }
     }
 }
 

@@ -44,15 +44,8 @@ impl Parser {
             self.expect_word("INTO")?;
             return self.insert();
         }
-        if self.consume_word("SELECT") {
-            return Ok(Statement::Select(self.select_after_keyword()?));
-        }
-        if self.consume_word("UPDATE") {
-            return self.update();
-        }
-        if self.consume_word("DELETE") {
-            self.expect_word("FROM")?;
-            return self.delete();
+        if let Some(statement) = self.query_statement()? {
+            return Ok(statement);
         }
         if self.consume_word("BEGIN") {
             return Ok(Statement::Begin);
@@ -75,10 +68,29 @@ impl Parser {
             return Ok(Statement::Release(self.identifier()?));
         }
         if self.consume_word("EXPLAIN") {
-            self.expect_word("SELECT")?;
-            return Ok(Statement::Explain(self.select_after_keyword()?));
+            let statement = self
+                .query_statement()?
+                .ok_or_else(|| self.expected("SELECT, UPDATE, or DELETE"))?;
+            return Ok(match statement {
+                Statement::Select(select) => Statement::Explain(select),
+                mutation => Statement::ExplainMutation(Box::new(mutation)),
+            });
         }
         Err(self.expected("CREATE, INSERT, SELECT, UPDATE, DELETE, or transaction command"))
+    }
+
+    fn query_statement(&mut self) -> io::Result<Option<Statement>> {
+        if self.consume_word("SELECT") {
+            return self.select_after_keyword().map(Statement::Select).map(Some);
+        }
+        if self.consume_word("UPDATE") {
+            return self.update().map(Some);
+        }
+        if self.consume_word("DELETE") {
+            self.expect_word("FROM")?;
+            return self.delete().map(Some);
+        }
+        Ok(None)
     }
 
     fn create_table(&mut self) -> io::Result<Statement> {

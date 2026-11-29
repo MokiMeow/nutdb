@@ -146,6 +146,7 @@ pub enum Statement {
     RollbackTo(String),
     Release(String),
     Explain(Select),
+    ExplainMutation(Box<Statement>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Primary-key lookup for UPDATE and DELETE and non-executing EXPLAIN plans
+  for both statements.
+
 - Local SQL REPL with savepoint recovery across failed inputs and scalar NULL
   predicates for filtering, joins, updates and deletes.
 

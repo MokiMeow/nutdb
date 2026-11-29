@@ -26,6 +26,21 @@ visits every candidate so a filter error cannot disappear behind a limit.
 This follows the bounded-heap approach in
 [PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
 
+The same primary-key lookup applies to `UPDATE` and `DELETE`, including
+reversed equality such as `42 = id`. The lookup sees pending writes and
+deletes in the transaction. Use `EXPLAIN` to inspect a mutation plan
+without changing rows.
+
+```sql
+EXPLAIN UPDATE orders SET amount = 20 WHERE id = 42;
+```
+
+```text
+IndexLookup(table=ORDERS, primary_key=42) -> Filter -> Update
+```
+
+[PostgreSQL mutation plans](https://www.postgresql.org/docs/current/using-explain.html)
+
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
 implemented, and `WHERE` retains only true. `NOT NULL` evaluates to unknown.
 `IS NULL` and `IS NOT NULL` return a Boolean for any scalar value. Use a

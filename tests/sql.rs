@@ -115,6 +115,82 @@ fn mutation_and_read_columns_are_resolved_on_empty_relations() {
 }
 
 #[test]
+fn indexed_mutations_observe_private_deletes_and_inserts() {
+    let dir = TempDir::new("indexed-mutations");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, score INT);
+         INSERT INTO t (id, score) VALUES (1, 10);
+         INSERT INTO t (id, score) VALUES (2, 20);",
+    )
+    .unwrap();
+    let plans = sql
+        .execute(
+            "EXPLAIN UPDATE t SET score = 90 WHERE 1 = id;
+             EXPLAIN DELETE FROM t WHERE id > 1;",
+        )
+        .unwrap();
+    assert_eq!(
+        plans,
+        [
+            SqlResult::Explain("IndexLookup(table=T, primary_key=1) -> Filter -> Update".into()),
+            SqlResult::Explain("Scan(table=T) -> Filter -> Delete".into()),
+        ]
+    );
+    let unchanged = sql.execute("SELECT score FROM t ORDER BY id;").unwrap();
+    assert_eq!(
+        rows(&unchanged[0]).1,
+        &[vec![Value::Integer(10)], vec![Value::Integer(20)]]
+    );
+    let mutations = sql
+        .execute(
+            "BEGIN;
+             DELETE FROM t WHERE 2 = id;
+             UPDATE t SET score = 99 WHERE id = 2;
+             INSERT INTO t (id, score) VALUES (2, 21);
+             UPDATE t SET id = 3 WHERE id = 2;
+             UPDATE t SET score = 30 WHERE 3 = id;
+             DELETE FROM t WHERE id = NULL;
+             UPDATE t SET score = 99 WHERE NULL = id;
+             COMMIT;",
+        )
+        .unwrap();
+    let affected: Vec<_> = mutations
+        .iter()
+        .filter_map(|result| match result {
+            SqlResult::Affected(count) => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(affected, [1, 0, 1, 1, 1, 0, 0]);
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let result = reopened.execute("SELECT * FROM t ORDER BY id;").unwrap();
+    let int = Value::Integer;
+    assert_eq!(
+        rows(&result[0]).1,
+        &[vec![int(1), int(10)], vec![int(3), int(30)]]
+    );
+}
+
+#[test]
+fn mutation_lookup_preserves_comparison_errors_only_on_visible_rows() {
+    let dir = TempDir::new("mutation-lookup-types");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute("CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
+    assert_eq!(
+        sql.execute("DELETE FROM t WHERE id = 'wrong type';")
+            .unwrap(),
+        [SqlResult::Affected(0)]
+    );
+    sql.execute("INSERT INTO t (id) VALUES (1);").unwrap();
+    let error = sql
+        .execute("DELETE FROM t WHERE id = 'wrong type';")
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot compare"), "{error}");
+}
+
+#[test]
 fn null_predicates_and_not_compose_with_filters_and_left_joins() {
     let dir = TempDir::new("null-filter");
     let mut engine = SqlEngine::open(dir.wal()).unwrap();
