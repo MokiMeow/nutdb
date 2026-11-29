@@ -23,7 +23,7 @@ use super::ast::{
     BinaryOp, ConflictAction, ConflictClause, ConflictValue, Expr, Projection, Select, SqlResult,
     Statement, Value,
 };
-use super::join::HashJoin;
+use super::join::JoinPlan;
 use super::parser::parse;
 use super::plan::{plan_access, plan_select, Access, Plan};
 
@@ -195,7 +195,7 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
         Statement::Delete { table, filter } => delete(txn, &table, filter, returning),
         Statement::Explain(select) => {
             if let Some(join) = &select.join {
-                let plan = HashJoin::bind(txn, &select, join)?;
+                let plan = JoinPlan::bind(txn, &select, join)?;
                 if plan.select.is_grouped() {
                     GroupedQuery::bind(&plan.select, &plan.scope)?;
                 }
@@ -401,7 +401,7 @@ fn bind_conflict(
 
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     if let Some(join) = &select.join {
-        let plan = HashJoin::bind(txn, select, join)?;
+        let plan = JoinPlan::bind(txn, select, join)?;
         return execute_selection(&plan.select, &plan.scope, |visit| plan.visit(txn, visit));
     }
     let schema = load_schema(txn, &select.table)?;

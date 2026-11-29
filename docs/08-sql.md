@@ -63,10 +63,13 @@ columns with their table names or use `AS` aliases, including for self-joins.
 Joined output uses qualified column names. `WHERE` filters the joined row
 after matching, and grouping, ordering and LIMIT operate on the result.
 
-`EXPLAIN` shows `HashJoin`. The executor builds a hash table over the right
-input and streams the left input from the same transaction snapshot. Duplicate
-right keys remain separate matches. An ordered LIMIT retains only the best
-result rows in addition to the right input. One join per query is supported.
+`EXPLAIN` shows `IndexJoin` when the right join column is its table's primary
+key. The executor streams the left input and looks up each non-NULL join key
+in the same transaction snapshot and private writes. This uses one lookup per
+eligible left row and avoids allocating a hash table for the right input.
+Other equality joins use `HashJoin`, which builds a hash table over the right
+input and preserves duplicate right matches. An ordered LIMIT retains only the
+best result rows. One join per query is supported.
 [PostgreSQL join semantics](https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-JOIN)
 and [hash join plans](https://www.postgresql.org/docs/current/using-explain.html)
 describe the SQL and physical operators.

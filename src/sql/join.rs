@@ -1,9 +1,9 @@
-//! Snapshot hash join. Bind columns before reading either input.
+//! Snapshot joins. Bind columns before reading either input.
 
 use std::collections::HashMap;
 use std::{fmt, io};
 
-use crate::catalog::{decode_row, load_schema, row_prefix, Schema};
+use crate::catalog::{decode_row, load_schema, row_key_for_primary, row_prefix, Schema};
 use crate::txn::Transaction;
 
 use super::ast::{Expr, Join, JoinKind, Projection, Select, SelectItem, Value};
@@ -12,7 +12,7 @@ use super::plan::format_select_tail;
 
 type Row = Vec<Value>;
 
-pub(super) struct HashJoin {
+pub(super) struct JoinPlan {
     left: Schema,
     right: Schema,
     left_key: usize,
@@ -22,7 +22,7 @@ pub(super) struct HashJoin {
     pub(super) select: Select,
 }
 
-impl HashJoin {
+impl JoinPlan {
     pub(super) fn bind(txn: &Transaction, select: &Select, join: &Join) -> io::Result<Self> {
         let left = load_schema(txn, &select.table)?;
         let right = load_schema(txn, &join.table)?;
@@ -76,6 +76,35 @@ impl HashJoin {
         txn: &Transaction,
         mut visit: impl FnMut(Row) -> io::Result<()>,
     ) -> io::Result<()> {
+        let unmatched = vec![Value::Null; self.right.columns.len()];
+        let mut emit = |row: Row| -> io::Result<()> {
+            if matches_filter(self.select.filter.as_ref(), &row, &self.scope)? {
+                visit(row)?;
+            }
+            Ok(())
+        };
+
+        if self.uses_index() {
+            return txn
+                .visit_prefix_with_lookup(&row_prefix(&self.left.name), |_, encoded, lookup| {
+                    let mut row = decode_row(encoded, &self.left)?;
+                    let primary = &row[self.left_key];
+                    if *primary != Value::Null {
+                        let key = row_key_for_primary(&self.right, primary)?;
+                        if let Some(encoded) = lookup.get(&key) {
+                            row.extend(decode_row(encoded, &self.right)?);
+                            return emit(row);
+                        }
+                    }
+                    if self.kind == JoinKind::Left {
+                        row.extend(unmatched.iter().cloned());
+                        emit(row)?;
+                    }
+                    Ok(())
+                })
+                .map_err(txn_error);
+        }
+
         let mut buckets: HashMap<Value, Vec<Row>> = HashMap::new();
         txn.visit_prefix(&row_prefix(&self.right.name), |_, encoded| {
             let row = decode_row(encoded, &self.right)?;
@@ -87,15 +116,6 @@ impl HashJoin {
         })
         .map_err(txn_error)?;
 
-        let unmatched = vec![Value::Null; self.right.columns.len()];
-        let mut emit = |row: Row| -> io::Result<()> {
-            if matches_filter(self.select.filter.as_ref(), &row, &self.scope)? {
-                visit(row)?;
-            }
-            Ok(())
-        };
-        // The two scans acquire the store lock in sequence. A join shares one
-        // MVCC snapshot and sees its transaction's overlay on each input.
         txn.visit_prefix(&row_prefix(&self.left.name), |_, encoded| {
             let row = decode_row(encoded, &self.left)?;
             if let Some(matches) = buckets.get(&row[self.left_key]) {
@@ -109,17 +129,26 @@ impl HashJoin {
         })
         .map_err(txn_error)
     }
+
+    fn uses_index(&self) -> bool {
+        self.right.columns[self.right_key].primary_key
+    }
 }
 
-impl fmt::Display for HashJoin {
+impl fmt::Display for JoinPlan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.kind {
             JoinKind::Inner => "INNER",
             JoinKind::Left => "LEFT",
         };
+        let operator = if self.uses_index() {
+            "IndexJoin"
+        } else {
+            "HashJoin"
+        };
         write!(
             formatter,
-            "HashJoin(kind={kind}, left={}, right={}, on={}={})",
+            "{operator}(kind={kind}, left={}, right={}, on={}={})",
             self.left.name,
             self.right.name,
             self.scope.columns[self.left_key].name,

@@ -64,6 +64,21 @@ pub struct Transaction {
     finished: bool,
 }
 
+pub(crate) struct SnapshotLookup<'a> {
+    versions: &'a BTreeMap<String, Vec<Version>>,
+    writes: &'a BTreeMap<String, Option<String>>,
+    snapshot: u64,
+}
+
+impl SnapshotLookup<'_> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        match self.writes.get(key) {
+            Some(value) => value.as_deref(),
+            None => visible_value(self.versions, key, self.snapshot),
+        }
+    }
+}
+
 struct Savepoint {
     name: String,
     undo_start: usize,
@@ -204,7 +219,7 @@ impl MvccStore {
 
     pub fn get_at(&self, key: &str, snapshot: u64) -> io::Result<Option<String>> {
         let inner = self.lock().map_err(txn_to_io)?;
-        Ok(visible_value(&inner.versions, key, snapshot))
+        Ok(visible_value(&inner.versions, key, snapshot).map(str::to_owned))
     }
 
     pub fn current_timestamp(&self) -> io::Result<u64> {
@@ -289,8 +304,22 @@ impl Transaction {
         prefix: &str,
         mut visit: impl FnMut(&str, &str) -> io::Result<()>,
     ) -> Result<(), TxnError> {
+        self.visit_prefix_with_lookup(prefix, |key, value, _| visit(key, value))
+    }
+
+    /// Visit rows with a lookup into the same locked snapshot and overlay.
+    pub(crate) fn visit_prefix_with_lookup(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, &str, &SnapshotLookup<'_>) -> io::Result<()>,
+    ) -> Result<(), TxnError> {
         self.ensure_open()?;
         let inner = self.store.lock()?;
+        let lookup = SnapshotLookup {
+            versions: &inner.versions,
+            writes: &self.writes,
+            snapshot: self.snapshot,
+        };
         let bounds = (Included(prefix), Unbounded);
         let committed = inner
             .versions
@@ -306,7 +335,7 @@ impl Transaction {
         for (key, chain) in committed {
             while let Some((write_key, value)) = writes.next_if(|(write_key, _)| *write_key < key) {
                 if let Some(value) = value {
-                    visit(write_key, value)?;
+                    visit(write_key, value, &lookup)?;
                 }
             }
             let value = match writes.next_if(|(write_key, _)| *write_key == key) {
@@ -318,12 +347,12 @@ impl Transaction {
                     .map(|version| &version.value),
             };
             if let Some(value) = value {
-                visit(key, value)?;
+                visit(key, value, &lookup)?;
             }
         }
         for (key, value) in writes {
             if let Some(value) = value {
-                visit(key, value)?;
+                visit(key, value, &lookup)?;
             }
         }
         Ok(())
@@ -535,17 +564,17 @@ impl Drop for Transaction {
     }
 }
 
-fn visible_value(
-    versions: &BTreeMap<String, Vec<Version>>,
+fn visible_value<'a>(
+    versions: &'a BTreeMap<String, Vec<Version>>,
     key: &str,
     snapshot: u64,
-) -> Option<String> {
+) -> Option<&'a str> {
     versions
         .get(key)?
         .iter()
         .rev()
         .find(|version| version.visible_at(snapshot))
-        .map(|version| version.value.clone())
+        .map(|version| version.value.as_str())
 }
 
 fn latest_change(versions: &BTreeMap<String, Vec<Version>>, key: &str) -> u64 {

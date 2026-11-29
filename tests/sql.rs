@@ -599,6 +599,68 @@ fn self_join_aliases_resolve_on_one_snapshot_and_observe_pending_rows() {
 }
 
 #[test]
+fn indexed_join_resolves_text_keys_against_the_transaction_overlay() {
+    let dir = TempDir::new("indexed-join-overlay");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE parent (code TEXT PRIMARY KEY, value INT);
+         CREATE TABLE child (id INT PRIMARY KEY, parent_code TEXT);
+         INSERT INTO parent (code, value) VALUES ('retired', 7);
+         INSERT INTO parent (code, value) VALUES ('existing', 9);
+         INSERT INTO child (id, parent_code) VALUES (1, 'retired');
+         INSERT INTO child (id, parent_code) VALUES (2, 'λ');
+         INSERT INTO child (id, parent_code) VALUES (3, NULL);
+         INSERT INTO child (id, parent_code) VALUES (4, 'existing');
+         INSERT INTO child (id, parent_code) VALUES (5, 'λ');
+         BEGIN;
+         DELETE FROM parent WHERE code = 'retired';
+         UPDATE parent SET value = 10 WHERE code = 'existing';
+         INSERT INTO parent (code, value) VALUES ('λ', 20);",
+    )
+    .unwrap();
+    let left = "SELECT child.id, value FROM child LEFT JOIN parent
+                ON parent.code = child.parent_code ORDER BY child.id;";
+    let explain = sql.execute(&format!("EXPLAIN {left}")).unwrap();
+    assert_eq!(explain[0], SqlResult::Explain(
+        "IndexJoin(kind=LEFT, left=CHILD, right=PARENT, on=CHILD.PARENT_CODE=PARENT.CODE) -> Project -> Sort(CHILD.ID ASC)".to_owned()
+    ));
+    let int = Value::Integer;
+    let null = Value::Null;
+    let visible = sql.execute(left).unwrap();
+    assert_eq!(
+        rows(&visible[0]).1,
+        &[
+            vec![int(1), null.clone()],
+            vec![int(2), int(20)],
+            vec![int(3), null.clone()],
+            vec![int(4), int(10)],
+            vec![int(5), int(20)],
+        ],
+    );
+    let inner = sql
+        .execute(
+            "SELECT child.id FROM child JOIN parent ON child.parent_code = parent.code
+         WHERE value > 10 ORDER BY child.id DESC LIMIT 1;",
+        )
+        .unwrap();
+    assert_eq!(rows(&inner[0]).1, &[vec![int(5)]]);
+
+    sql.execute("ROLLBACK;").unwrap();
+    drop(sql);
+    let original = SqlEngine::open(dir.wal()).unwrap().execute(left).unwrap();
+    assert_eq!(
+        rows(&original[0]).1,
+        &[
+            vec![int(1), int(7)],
+            vec![int(2), null.clone()],
+            vec![int(3), null.clone()],
+            vec![int(4), int(9)],
+            vec![int(5), null],
+        ],
+    );
+}
+
+#[test]
 fn joins_validate_bindings_even_for_empty_inputs() {
     let dir = TempDir::new("hash-join-rejections");
     let mut sql = SqlEngine::open(dir.wal()).unwrap();
