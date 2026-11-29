@@ -188,12 +188,15 @@ majority-before-acknowledge for the TCP key/value cluster. Tests manufacture
 corruption, crashes, partitions, pauses, timeouts, restarts, and stale reads.
 
 It does **not** provide serializable isolation (write skew is possible),
-Byzantine-fault tolerance, distributed SQL transactions, joins, secondary
+Byzantine-fault tolerance, distributed SQL transactions, secondary
 indexes, Raft snapshot transfer, or a PostgreSQL wire protocol. TCP reads and
 writes are key/value operations; SQL is currently local. The TCP service does
 not yet drive the Raft state machine. Durability also assumes the operating
 system and storage device honor `sync_file`; consumer hardware can lie about
 flush completion, and NutDB cannot detect that.
+
+Local SQL supports two-table inner and left joins, grouped aggregates,
+and bounded ordered LIMIT. [SQL examples and plans](docs/08-sql.md).
 
 Failed disk writes are indeterminate and require close/recovery before further
 mutations. Failed statements inside explicit SQL transactions require

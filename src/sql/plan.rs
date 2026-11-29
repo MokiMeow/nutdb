@@ -58,32 +58,37 @@ impl fmt::Display for Plan {
                 self.select.table
             )?,
         }
-        if self.select.filter.is_some() {
-            write!(formatter, " -> Filter")?;
-        }
-        if self.select.is_grouped() {
-            write!(
-                formatter,
-                " -> Aggregate(group_by={})",
-                self.select.group_by.join(",")
-            )?;
-        } else if let (Some((column, ascending)), Some(limit)) =
-            (&self.select.order_by, self.select.limit)
-        {
-            let direction = if *ascending { "ASC" } else { "DESC" };
-            return write!(
-                formatter,
-                " -> TopN({column} {direction}, limit={limit}) -> Project"
-            );
-        }
-        write!(formatter, " -> Project")?;
-        if let Some((column, ascending)) = &self.select.order_by {
-            let direction = if *ascending { "ASC" } else { "DESC" };
-            write!(formatter, " -> Sort({column} {direction})")?;
-        }
-        if let Some(limit) = self.select.limit {
-            write!(formatter, " -> Limit({limit})")?;
-        }
-        Ok(())
+        format_select_tail(&self.select, formatter)
     }
+}
+
+pub(super) fn format_select_tail(
+    select: &Select,
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    if select.filter.is_some() {
+        write!(formatter, " -> Filter")?;
+    }
+    if select.is_grouped() {
+        write!(
+            formatter,
+            " -> Aggregate(group_by={})",
+            select.group_by.join(",")
+        )?;
+    } else if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
+        let direction = if *ascending { "ASC" } else { "DESC" };
+        return write!(
+            formatter,
+            " -> TopN({column} {direction}, limit={limit}) -> Project"
+        );
+    }
+    write!(formatter, " -> Project")?;
+    if let Some((column, ascending)) = &select.order_by {
+        let direction = if *ascending { "ASC" } else { "DESC" };
+        write!(formatter, " -> Sort({column} {direction})")?;
+    }
+    if let Some(limit) = select.limit {
+        write!(formatter, " -> Limit({limit})")?;
+    }
+    Ok(())
 }

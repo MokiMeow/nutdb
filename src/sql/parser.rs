@@ -3,7 +3,7 @@
 use std::io;
 
 use super::ast::{
-    Aggregate, BinaryOp, ColumnDef, DataType, Expr, Projection, Select, SelectItem, Statement,
+    Aggregate, BinaryOp, ColumnDef, DataType, Expr, Join, JoinKind, Projection, Select, SelectItem, Statement,
     Value,
 };
 use super::lexer::{error, lex, Token, TokenKind};
@@ -131,6 +131,8 @@ impl Parser {
         };
         self.expect_word("FROM")?;
         let table = self.identifier()?;
+        let left_alias = self.table_alias()?;
+        let join = self.join_after_table(left_alias)?;
         let filter = if self.consume_word("WHERE") {
             Some(self.expr()?)
         } else {
@@ -140,7 +142,7 @@ impl Parser {
         if self.consume_word("GROUP") {
             self.expect_word("BY")?;
             loop {
-                group_by.push(self.identifier()?);
+                group_by.push(self.column_ref()?);
                 if !self.consume_simple(&TokenKind::Comma) {
                     break;
                 }
@@ -148,7 +150,7 @@ impl Parser {
         }
         let order_by = if self.consume_word("ORDER") {
             self.expect_word("BY")?;
-            let column = self.identifier()?;
+            let column = self.column_ref()?;
             let ascending = if self.consume_word("DESC") {
                 false
             } else {
@@ -170,12 +172,46 @@ impl Parser {
         };
         Ok(Select {
             table,
+            join,
             projection,
             filter,
             group_by,
             order_by,
             limit,
         })
+    }
+
+    fn table_alias(&mut self) -> io::Result<Option<String>> {
+        if self.consume_word("AS") {
+            Ok(Some(self.identifier()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn join_after_table(&mut self, left_alias: Option<String>) -> io::Result<Option<Join>> {
+        let kind = if self.consume_word("LEFT") {
+            self.consume_word("OUTER");
+            self.expect_word("JOIN")?;
+            JoinKind::Left
+        } else if self.consume_word("INNER") {
+            self.expect_word("JOIN")?;
+            JoinKind::Inner
+        } else if self.consume_word("JOIN") {
+            JoinKind::Inner
+        } else {
+            if left_alias.is_some() {
+                return Err(self.expected("JOIN after table alias"));
+            }
+            return Ok(None);
+        };
+        let table = self.identifier()?;
+        let right_alias = self.table_alias()?;
+        self.expect_word("ON")?;
+        let first = self.column_ref()?;
+        self.expect_simple(TokenKind::Eq, "'=' in JOIN condition")?;
+        let second = self.column_ref()?;
+        Ok(Some(Join { kind, table, left_alias, right_alias, operands: (first, second) }))
     }
 
     fn update(&mut self) -> io::Result<Statement> {
@@ -278,7 +314,7 @@ impl Parser {
             {
                 Ok(Expr::Literal(self.literal()?))
             }
-            TokenKind::Word(_) => Ok(Expr::Column(self.identifier()?)),
+            TokenKind::Word(_) => Ok(Expr::Column(self.column_ref()?)),
             _ => Err(self.expected("column, literal, or parenthesized expression")),
         }
     }
@@ -311,7 +347,7 @@ impl Parser {
         let mut items = Vec::new();
         loop {
             let pos = self.peek().pos;
-            let name = self.identifier()?;
+            let name = self.column_ref()?;
             let item = if self.consume_simple(&TokenKind::LeftParen) {
                 let kind = match name.as_str() {
                     "COUNT" => Aggregate::Count,
@@ -323,7 +359,7 @@ impl Parser {
                 let column = if kind == Aggregate::Count && self.consume_simple(&TokenKind::Star) {
                     None
                 } else {
-                    Some(self.identifier()?)
+                    Some(self.column_ref()?)
                 };
                 self.expect_simple(TokenKind::RightParen, "')'")?;
                 let alias = if self.consume_word("AS") {
@@ -361,6 +397,15 @@ impl Parser {
 
     fn identifier(&mut self) -> io::Result<String> {
         self.word()
+    }
+
+    fn column_ref(&mut self) -> io::Result<String> {
+        let name = self.identifier()?;
+        if self.consume_simple(&TokenKind::Dot) {
+            Ok(format!("{name}.{}", self.identifier()?))
+        } else {
+            Ok(name)
+        }
     }
 
     fn word(&mut self) -> io::Result<String> {

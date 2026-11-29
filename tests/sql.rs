@@ -34,6 +34,153 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn hash_joins_keep_duplicate_matches_and_null_extend_unmatched_rows() {
+    let dir = TempDir::new("hash-join");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE owners (id INT PRIMARY KEY, name TEXT, region TEXT);
+         CREATE TABLE orders (id INT PRIMARY KEY, owner INT, amount INT);
+         INSERT INTO owners (id, name, region) VALUES (1, 'ada', 'east');
+         INSERT INTO owners (id, name, region) VALUES (2, 'alan', 'west');
+         INSERT INTO owners (id, name, region) VALUES (3, 'grace', NULL);
+         INSERT INTO orders (id, owner, amount) VALUES (1, 1, 10);
+         INSERT INTO orders (id, owner, amount) VALUES (2, 1, 20);
+         INSERT INTO orders (id, owner, amount) VALUES (3, NULL, 99);
+         INSERT INTO orders (id, owner, amount) VALUES (4, 2, NULL);",
+    )
+    .unwrap();
+    let out = sql
+        .execute(
+            "SELECT owners.name, orders.amount FROM owners
+          INNER JOIN orders ON orders.owner = owners.id WHERE amount > 0 ORDER BY amount DESC;
+         SELECT name, orders.id FROM owners LEFT OUTER JOIN orders ON owners.id = orders.owner;
+         EXPLAIN SELECT name, amount FROM owners LEFT JOIN orders ON owners.id = orders.owner
+          ORDER BY amount DESC LIMIT 1;
+         SELECT name, amount FROM owners LEFT JOIN orders ON owners.id = orders.owner
+          ORDER BY amount DESC LIMIT 1;
+         SELECT name, COUNT(orders.id) AS purchases, SUM(orders.amount) AS total
+          FROM owners LEFT JOIN orders ON owners.id = orders.owner GROUP BY owners.name
+          ORDER BY purchases DESC;",
+        )
+        .unwrap();
+    let text = |name: &str| Value::Text(name.to_owned());
+    let int = Value::Integer;
+    assert_eq!(
+        rows(&out[0]).1,
+        &[vec![text("ada"), int(20)], vec![text("ada"), int(10)]]
+    );
+    assert_eq!(
+        rows(&out[1]).1,
+        &[
+            vec![text("ada"), int(1)],
+            vec![text("ada"), int(2)],
+            vec![text("alan"), int(4)],
+            vec![text("grace"), Value::Null]
+        ]
+    );
+    assert_eq!(out[2], SqlResult::Explain(
+        "HashJoin(kind=LEFT, left=OWNERS, right=ORDERS, on=OWNERS.ID=ORDERS.OWNER) -> TopN(ORDERS.AMOUNT DESC, limit=1) -> Project".to_owned()
+    ));
+    assert_eq!(rows(&out[3]).1, &[vec![text("ada"), int(20)]]);
+    assert_eq!(
+        rows(&out[4]).1,
+        &[
+            vec![text("ada"), int(2), int(30)],
+            vec![text("alan"), int(1), Value::Null],
+            vec![text("grace"), int(0), Value::Null]
+        ]
+    );
+}
+
+#[test]
+fn self_join_aliases_resolve_on_one_snapshot_and_observe_pending_rows() {
+    let dir = TempDir::new("self-join-snapshot");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE people (id INT PRIMARY KEY, name TEXT, manager INT);
+         INSERT INTO people (id, name, manager) VALUES (1, 'root', NULL);
+         INSERT INTO people (id, name, manager) VALUES (2, 'child', 1);
+         BEGIN;
+         UPDATE people SET name = 'changed' WHERE id = 1;
+         INSERT INTO people (id, name, manager) VALUES (3, 'leaf', 2);",
+    )
+    .unwrap();
+    let query = "SELECT emp.name, boss.name FROM people AS emp
+        LEFT JOIN people AS boss ON emp.manager = boss.id ORDER BY emp.id;";
+    let result = sql.execute(query).unwrap();
+    let (columns, visible) = rows(&result[0]);
+    let text = |name: &str| Value::Text(name.to_owned());
+    assert_eq!(columns, &["EMP.NAME", "BOSS.NAME"]);
+    assert_eq!(
+        visible,
+        &[
+            vec![text("changed"), Value::Null],
+            vec![text("child"), text("changed")],
+            vec![text("leaf"), text("child")]
+        ]
+    );
+    sql.execute("ROLLBACK;").unwrap();
+    drop(sql);
+    let result = SqlEngine::open(dir.wal()).unwrap().execute(query).unwrap();
+    assert_eq!(
+        rows(&result[0]).1,
+        &[
+            vec![text("root"), Value::Null],
+            vec![text("child"), text("root")]
+        ]
+    );
+}
+
+#[test]
+fn joins_validate_bindings_even_for_empty_inputs() {
+    let dir = TempDir::new("hash-join-rejections");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE a (id INT PRIMARY KEY, note TEXT);
+        CREATE TABLE b (id INT PRIMARY KEY, a_id INT, flag BOOL);",
+    )
+    .unwrap();
+    for (query, expected) in [
+        (
+            "SELECT id FROM a JOIN b ON a.id = b.a_id;",
+            "ambiguous JOIN column",
+        ),
+        (
+            "EXPLAIN SELECT a.id FROM a JOIN b ON a.id = b.flag;",
+            "different types",
+        ),
+        (
+            "SELECT a.id FROM a JOIN b ON a.note = a.id;",
+            "one column from each",
+        ),
+        (
+            "SELECT a.missing FROM a JOIN b ON a.id = b.a_id;",
+            "unknown JOIN column",
+        ),
+        (
+            "SELECT a.id FROM a JOIN a ON a.id = a.id;",
+            "distinct names",
+        ),
+        (
+            "SELECT a.id FROM a JOIN b ON a.id > b.a_id;",
+            "'=' in JOIN condition",
+        ),
+    ] {
+        assert!(
+            sql.execute(query)
+                .unwrap_err()
+                .to_string()
+                .contains(expected),
+            "{query}"
+        );
+    }
+    let empty = sql
+        .execute("SELECT * FROM a LEFT JOIN b ON a.id = b.a_id;")
+        .unwrap();
+    assert!(rows(&empty[0]).1.is_empty());
+}
+
+#[test]
 fn grouped_aggregates_use_the_transaction_view_and_sort_by_alias() {
     let dir = TempDir::new("grouped-aggregates");
     let mut sql = SqlEngine::open(dir.wal()).unwrap();

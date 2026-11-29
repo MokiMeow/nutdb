@@ -1,6 +1,6 @@
 //! SQL execution over [`crate::txn::MvccStore`].
 //!
-//! Scans and filters use a pull iterator (`next() -> Result<Option<Row>>`).
+//! Scans and joins deliver each matching row directly to the selection operator.
 //! Full sorts materialize their input. A sort with LIMIT keeps a bounded heap
 //! fed directly by the MVCC scan.
 //! Parsing or data-statement errors make an explicit transaction rollback-only.
@@ -20,6 +20,7 @@ use crate::txn::{MvccStore, Transaction, TxnError};
 
 use super::aggregate::GroupedQuery;
 use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
+use super::join::HashJoin;
 use super::parser::parse;
 use super::plan::{plan_select, Access, Plan};
 
@@ -156,6 +157,13 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
         } => update(txn, &table, assignments, filter),
         Statement::Delete { table, filter } => delete(txn, &table, filter),
         Statement::Explain(select) => {
+            if let Some(join) = &select.join {
+                let plan = HashJoin::bind(txn, &select, join)?;
+                if plan.select.is_grouped() {
+                    GroupedQuery::bind(&plan.select, &plan.scope)?;
+                }
+                return Ok(SqlResult::Explain(plan.to_string()));
+            }
             let schema = load_schema(txn, &select.table)?;
             if select.is_grouped() {
                 GroupedQuery::bind(&select, &schema)?;
@@ -202,53 +210,59 @@ fn insert(
 }
 
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
+    if let Some(join) = &select.join {
+        let plan = HashJoin::bind(txn, select, join)?;
+        return execute_selection(&plan.select, &plan.scope, |visit| plan.visit(txn, visit));
+    }
     let schema = load_schema(txn, &select.table)?;
     let plan = plan_select(select, &schema);
+    execute_selection(select, &schema, |visit| {
+        visit_matching_rows(txn, &schema, &plan, visit)
+    })
+}
+
+fn execute_selection(
+    select: &Select,
+    schema: &Schema,
+    visit: impl FnOnce(&mut dyn FnMut(Row) -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<SqlResult> {
     if select.is_grouped() {
-        let mut grouped = GroupedQuery::bind(select, &schema)?;
-        visit_matching_rows(txn, &schema, &plan, |row| grouped.push(&row))?;
+        let mut grouped = GroupedQuery::bind(select, schema)?;
+        visit(&mut |row| grouped.push(&row))?;
         return grouped.finish();
     }
-    if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
-        let index = schema
-            .column_index(column)
-            .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))?;
-        let materialized = top_rows(txn, &schema, &plan, index, *ascending, limit)?;
-        return project_rows(&schema, &select.projection, materialized);
+    let order = select
+        .order_by
+        .as_ref()
+        .map(|(column, ascending)| {
+            schema
+                .column_index(column)
+                .map(|index| (index, *ascending))
+                .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))
+        })
+        .transpose()?;
+    if let (Some((index, ascending)), Some(limit)) = (order, select.limit) {
+        let materialized = top_rows(index, ascending, limit, visit)?;
+        return project_rows(schema, &select.projection, materialized);
     }
-    let rows = access_rows(txn, &schema, &plan)?;
-    let mut source: Box<dyn RowSource> = Box::new(VecSource {
-        rows: rows.into_iter(),
-    });
-    if let Some(filter) = &select.filter {
-        source = Box::new(FilterSource {
-            input: source,
-            filter: filter.clone(),
-            schema: schema.clone(),
-        });
-    }
-    let mut materialized = Vec::new();
-    while let Some(row) = source.next()? {
-        materialized.push(row);
-    }
-    if let Some((column, ascending)) = &select.order_by {
-        let index = schema
-            .column_index(column)
-            .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))?;
-        materialized.sort_by(|left, right| {
+    let mut rows = Vec::new();
+    visit(&mut |row| {
+        if select.limit.is_none_or(|limit| rows.len() < limit) {
+            rows.push(row);
+        }
+        Ok(())
+    })?;
+    if let Some((index, ascending)) = order {
+        rows.sort_by(|left, right| {
             let order = compare_for_sort(&left[index], &right[index]);
-            if *ascending {
+            if ascending {
                 order
             } else {
                 order.reverse()
             }
         });
     }
-    if let Some(limit) = select.limit {
-        materialized.truncate(limit);
-    }
-
-    project_rows(&schema, &select.projection, materialized)
+    project_rows(schema, &select.projection, rows)
 }
 
 fn project_rows(
@@ -271,16 +285,14 @@ enum SortKey {
 }
 
 fn top_rows(
-    txn: &Transaction,
-    schema: &Schema,
-    plan: &Plan,
     index: usize,
     ascending: bool,
     limit: usize,
+    visit: impl FnOnce(&mut dyn FnMut(Row) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<Vec<Row>> {
     let mut heap = BinaryHeap::new();
     let mut ordinal = 0;
-    visit_matching_rows(txn, schema, plan, |row| {
+    visit(&mut |row| {
         if limit == 0 {
             return Ok(());
         }
@@ -405,37 +417,6 @@ fn all_rows(txn: &Transaction, schema: &Schema) -> io::Result<Vec<(String, Row)>
         .collect()
 }
 
-trait RowSource {
-    fn next(&mut self) -> io::Result<Option<Row>>;
-}
-
-struct VecSource {
-    rows: std::vec::IntoIter<Row>,
-}
-
-impl RowSource for VecSource {
-    fn next(&mut self) -> io::Result<Option<Row>> {
-        Ok(self.rows.next())
-    }
-}
-
-struct FilterSource {
-    input: Box<dyn RowSource>,
-    filter: Expr,
-    schema: Schema,
-}
-
-impl RowSource for FilterSource {
-    fn next(&mut self) -> io::Result<Option<Row>> {
-        while let Some(row) = self.input.next()? {
-            if matches_filter(Some(&self.filter), &row, &self.schema)? {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
-    }
-}
-
 fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<String>, Vec<usize>)> {
     match projection {
         Projection::Aggregates(_) => Err(input("sql: aggregate projection requires grouping")),
@@ -461,7 +442,11 @@ fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<Strin
     }
 }
 
-fn matches_filter(filter: Option<&Expr>, row: &[Value], schema: &Schema) -> io::Result<bool> {
+pub(super) fn matches_filter(
+    filter: Option<&Expr>,
+    row: &[Value],
+    schema: &Schema,
+) -> io::Result<bool> {
     let Some(filter) = filter else {
         return Ok(true);
     };
@@ -544,13 +529,13 @@ fn compare_for_sort(left: &Value, right: &Value) -> Ordering {
     }
 }
 
-fn txn_error(error: TxnError) -> io::Error {
+pub(super) fn txn_error(error: TxnError) -> io::Error {
     match error {
         TxnError::Io(error) => error,
         other => input(&other.to_string()),
     }
 }
 
-fn input(message: &str) -> io::Error {
+pub(super) fn input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }

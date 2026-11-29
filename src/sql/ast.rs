@@ -7,7 +7,7 @@ pub enum DataType {
     Boolean,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Null,
     Integer(i64),
@@ -84,11 +84,27 @@ pub enum SelectItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Select {
     pub table: String,
+    pub join: Option<Join>,
     pub projection: Projection,
     pub filter: Option<Expr>,
     pub group_by: Vec<String>,
     pub order_by: Option<(String, bool)>,
     pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: String,
+    pub left_alias: Option<String>,
+    pub right_alias: Option<String>,
+    pub operands: (String, String),
 }
 
 impl Select {

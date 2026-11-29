@@ -1,8 +1,9 @@
-//! SQL frontend, planner, and iterator-style executor.
+//! SQL frontend, planner, and streaming executor.
 
 mod aggregate;
 pub mod ast;
 pub mod executor;
+mod join;
 pub mod lexer;
 pub mod parser;
 pub mod plan;

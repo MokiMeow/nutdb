@@ -1,0 +1,205 @@
+//! Snapshot hash join. Bind columns before reading either input.
+
+use std::collections::HashMap;
+use std::{fmt, io};
+
+use crate::catalog::{decode_row, load_schema, row_prefix, Schema};
+use crate::txn::Transaction;
+
+use super::ast::{Expr, Join, JoinKind, Projection, Select, SelectItem, Value};
+use super::executor::{input, matches_filter, txn_error};
+use super::plan::format_select_tail;
+
+type Row = Vec<Value>;
+
+pub(super) struct HashJoin {
+    left: Schema,
+    right: Schema,
+    left_key: usize,
+    right_key: usize,
+    kind: JoinKind,
+    pub(super) scope: Schema,
+    pub(super) select: Select,
+}
+
+impl HashJoin {
+    pub(super) fn bind(txn: &Transaction, select: &Select, join: &Join) -> io::Result<Self> {
+        let left = load_schema(txn, &select.table)?;
+        let right = load_schema(txn, &join.table)?;
+        let left_name = join.left_alias.as_deref().unwrap_or(&select.table);
+        let right_name = join.right_alias.as_deref().unwrap_or(&join.table);
+        if left_name == right_name {
+            return Err(input(
+                "sql: JOIN inputs must have distinct names or aliases",
+            ));
+        }
+        let mut scope = Schema {
+            name: String::new(),
+            columns: Vec::new(),
+        };
+        for (input, qualifier) in [(&left, left_name), (&right, right_name)] {
+            scope
+                .columns
+                .extend(input.columns.iter().cloned().map(|mut column| {
+                    column.name = format!("{qualifier}.{}", column.name);
+                    column
+                }));
+        }
+
+        let first = resolve(&scope, &join.operands.0)?;
+        let second = resolve(&scope, &join.operands.1)?;
+        let left_width = left.columns.len();
+        let (left_key, combined_right_key) = match (first < left_width, second < left_width) {
+            (true, false) => (first, second),
+            (false, true) => (second, first),
+            _ => return Err(input("sql: JOIN requires one column from each input")),
+        };
+        if scope.columns[left_key].data_type != scope.columns[combined_right_key].data_type {
+            return Err(input("sql: JOIN columns have different types"));
+        }
+
+        let mut select = select.clone();
+        bind_columns(&scope, &mut select)?;
+        Ok(Self {
+            left,
+            right,
+            left_key,
+            right_key: combined_right_key - left_width,
+            kind: join.kind,
+            scope,
+            select,
+        })
+    }
+
+    pub(super) fn visit(
+        &self,
+        txn: &Transaction,
+        mut visit: impl FnMut(Row) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut buckets: HashMap<Value, Vec<Row>> = HashMap::new();
+        txn.visit_prefix(&row_prefix(&self.right.name), |_, encoded| {
+            let row = decode_row(encoded, &self.right)?;
+            let key = &row[self.right_key];
+            if *key != Value::Null {
+                buckets.entry(key.clone()).or_default().push(row);
+            }
+            Ok(())
+        })
+        .map_err(txn_error)?;
+
+        let unmatched = vec![Value::Null; self.right.columns.len()];
+        let mut emit = |row: Row| -> io::Result<()> {
+            if matches_filter(self.select.filter.as_ref(), &row, &self.scope)? {
+                visit(row)?;
+            }
+            Ok(())
+        };
+        // The two scans acquire the store lock in sequence. A join shares one
+        // MVCC snapshot and sees its transaction's overlay on each input.
+        txn.visit_prefix(&row_prefix(&self.left.name), |_, encoded| {
+            let row = decode_row(encoded, &self.left)?;
+            if let Some(matches) = buckets.get(&row[self.left_key]) {
+                for right in matches {
+                    emit(row.iter().chain(right).cloned().collect())?;
+                }
+            } else if self.kind == JoinKind::Left {
+                emit(row.into_iter().chain(unmatched.iter().cloned()).collect())?;
+            }
+            Ok(())
+        })
+        .map_err(txn_error)
+    }
+}
+
+impl fmt::Display for HashJoin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            JoinKind::Inner => "INNER",
+            JoinKind::Left => "LEFT",
+        };
+        write!(
+            formatter,
+            "HashJoin(kind={kind}, left={}, right={}, on={}={})",
+            self.left.name,
+            self.right.name,
+            self.scope.columns[self.left_key].name,
+            self.scope.columns[self.left.columns.len() + self.right_key].name
+        )?;
+        format_select_tail(&self.select, formatter)
+    }
+}
+
+fn resolve(scope: &Schema, name: &str) -> io::Result<usize> {
+    if name.contains('.') {
+        return scope
+            .column_index(name)
+            .ok_or_else(|| input(&format!("sql: unknown JOIN column '{name}'")));
+    }
+    let mut matches = scope.columns.iter().enumerate().filter(|(_, column)| {
+        column
+            .name
+            .split_once('.')
+            .is_some_and(|(_, candidate)| candidate == name)
+    });
+    let (index, _) = matches
+        .next()
+        .ok_or_else(|| input(&format!("sql: unknown JOIN column '{name}'")))?;
+    if matches.next().is_some() {
+        return Err(input(&format!("sql: ambiguous JOIN column '{name}'")));
+    }
+    Ok(index)
+}
+
+fn bind_columns(scope: &Schema, select: &mut Select) -> io::Result<()> {
+    let qualify = |name: &mut String| -> io::Result<()> {
+        name.clone_from(&scope.columns[resolve(scope, name)?].name);
+        Ok(())
+    };
+    if let Some(filter) = &mut select.filter {
+        bind_expr(filter, &qualify)?;
+    }
+    for name in &mut select.group_by {
+        qualify(name)?;
+    }
+    let mut aliases = Vec::new();
+    match &mut select.projection {
+        Projection::All => {}
+        Projection::Columns(names) => {
+            for name in names {
+                qualify(name)?;
+            }
+        }
+        Projection::Aggregates(items) => {
+            for item in items {
+                match item {
+                    SelectItem::Column(name) => qualify(name)?,
+                    SelectItem::Aggregate { column, alias, .. } => {
+                        if let Some(name) = column {
+                            qualify(name)?;
+                        }
+                        if let Some(alias) = alias {
+                            aliases.push(alias.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((column, _)) = &mut select.order_by {
+        if !aliases.contains(&column.as_str()) {
+            qualify(column)?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_expr(expr: &mut Expr, qualify: &impl Fn(&mut String) -> io::Result<()>) -> io::Result<()> {
+    match expr {
+        Expr::Column(name) => qualify(name),
+        Expr::Literal(_) => Ok(()),
+        Expr::Binary { left, right, .. } => {
+            bind_expr(left, qualify)?;
+            bind_expr(right, qualify)
+        }
+    }
+}

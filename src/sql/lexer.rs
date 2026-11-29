@@ -11,6 +11,7 @@ pub enum TokenKind {
     LeftParen,
     RightParen,
     Star,
+    Dot,
     Semicolon,
     Eq,
     Ne,
@@ -41,6 +42,10 @@ pub fn lex(source: &str) -> io::Result<Vec<Token>> {
             b',' => {
                 offset += 1;
                 TokenKind::Comma
+            }
+            b'.' => {
+                offset += 1;
+                TokenKind::Dot
             }
             b'(' => {
                 offset += 1;

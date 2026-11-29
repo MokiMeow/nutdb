@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Two-table inner and left hash joins with qualified names, aliases, self-joins,
+  grouped results, and bounded ordered limits.
+
 - Streaming COUNT, SUM, MIN, and MAX with GROUP BY, alias ordering, and an
   Aggregate stage in EXPLAIN.
 
