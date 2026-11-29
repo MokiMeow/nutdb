@@ -36,6 +36,40 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn standalone_reads_and_explain_leave_the_wal_unchanged() {
+    let dir = TempDir::new("sql-snapshot-reads");
+    let mut engine = SqlEngine::open(dir.wal()).unwrap();
+    engine
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, value INT);
+         INSERT INTO t (id, value) VALUES (1, 7);",
+        )
+        .unwrap();
+    let original = fs::read(dir.wal()).unwrap();
+
+    let results = engine
+        .execute(
+            "SELECT value FROM t WHERE id = 1;
+         EXPLAIN SELECT value FROM t WHERE id = 1;
+         EXPLAIN UPDATE t SET value = 9 WHERE id = 1;",
+        )
+        .unwrap();
+    assert_eq!(rows(&results[0]).1, &[vec![Value::Integer(7)]]);
+    assert!(matches!(&results[1], SqlResult::Explain(plan) if plan.contains("IndexLookup")));
+    assert!(matches!(&results[2], SqlResult::Explain(plan) if plan.contains("Update")));
+    assert!(engine.execute("SELECT * FROM absent;").is_err());
+    assert_eq!(fs::read(dir.wal()).unwrap(), original);
+    drop(engine);
+
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let result = reopened
+        .execute("SELECT value FROM t WHERE id = 1;")
+        .unwrap();
+    assert_eq!(rows(&result[0]).1, &[vec![Value::Integer(7)]]);
+    assert_eq!(fs::read(dir.wal()).unwrap(), original);
+}
+
+#[test]
 fn rejected_multirow_mutations_append_no_wal_records() {
     let dir = TempDir::new("mutation-preflight");
     let mut engine = SqlEngine::open(dir.wal()).unwrap();

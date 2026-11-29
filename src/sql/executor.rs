@@ -124,6 +124,11 @@ impl SqlEngine {
                     .map_err(txn_error)?;
                 Ok(SqlResult::Released(name))
             }
+            Statement::Select(select) => self.with_snapshot(|txn| select_rows(txn, &select)),
+            Statement::Explain(select) => self.with_snapshot(|txn| explain_select(txn, &select)),
+            Statement::ExplainMutation(mutation) => {
+                self.with_snapshot(|txn| explain_mutation(txn, *mutation))
+            }
             other => self.with_transaction(|txn| execute_data(txn, other)),
         }
     }
@@ -152,6 +157,13 @@ impl SqlEngine {
                 Err(error)
             }
         }
+    }
+
+    fn with_snapshot<T>(&self, read: impl FnOnce(&Transaction) -> io::Result<T>) -> io::Result<T> {
+        if let Some(active) = &self.active {
+            return read(&active.txn);
+        }
+        self.store.with_snapshot(read).map_err(txn_error)?
     }
 }
 
@@ -186,39 +198,39 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
             values,
             conflict,
         } => insert(txn, &table, columns, values, Some(conflict), returning),
-        Statement::Select(select) => select_rows(txn, &select),
         Statement::Update {
             table,
             assignments,
             filter,
         } => update(txn, &table, assignments, filter, returning),
         Statement::Delete { table, filter } => delete(txn, &table, filter, returning),
-        Statement::Explain(select) => {
-            if let Some(join) = &select.join {
-                let plan = JoinPlan::bind(txn, &select, join)?;
-                if plan.select.is_grouped() {
-                    GroupedQuery::bind(&plan.select, &plan.scope)?;
-                }
-                return Ok(SqlResult::Explain(plan.to_string()));
-            }
-            let schema = load_schema(txn, &select.table)?;
-            validate_filter(select.filter.as_ref(), &schema)?;
-            if select.is_grouped() {
-                GroupedQuery::bind(&select, &schema)?;
-            }
-            Ok(SqlResult::Explain(
-                plan_select(&select, &schema).to_string(),
-            ))
-        }
-        Statement::ExplainMutation(mutation) => explain_mutation(txn, *mutation),
         Statement::Returning { .. } => Err(input("sql: nested RETURNING clause")),
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint(_)
         | Statement::RollbackTo(_)
-        | Statement::Release(_) => Err(input("sql: internal transaction dispatch error")),
+        | Statement::Release(_)
+        | Statement::Select(_)
+        | Statement::Explain(_)
+        | Statement::ExplainMutation(_) => Err(input("sql: internal transaction dispatch error")),
     }
+}
+
+fn explain_select(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
+    if let Some(join) = &select.join {
+        let plan = JoinPlan::bind(txn, select, join)?;
+        if plan.select.is_grouped() {
+            GroupedQuery::bind(&plan.select, &plan.scope)?;
+        }
+        return Ok(SqlResult::Explain(plan.to_string()));
+    }
+    let schema = load_schema(txn, &select.table)?;
+    validate_filter(select.filter.as_ref(), &schema)?;
+    if select.is_grouped() {
+        GroupedQuery::bind(select, &schema)?;
+    }
+    Ok(SqlResult::Explain(plan_select(select, &schema).to_string()))
 }
 
 fn split_returning(statement: Statement) -> (Statement, Option<Projection>) {

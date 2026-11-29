@@ -232,6 +232,10 @@ transaction. A successful explicit `COMMIT` earlier in a batch is also unaffecte
 by a later execution error. Use `BEGIN` and `COMMIT` around all statements that
 must succeed or fail together.
 
+Standalone `SELECT` and `EXPLAIN` take a read snapshot without appending WAL
+records. An explicit transaction uses its existing snapshot and sees its own
+pending writes. [SQLite WAL read snapshots](https://www.sqlite.org/wal.html)
+
 The rollback-only rule follows the transaction-error model described in
 [PostgreSQL's transaction tutorial](https://www.postgresql.org/docs/current/tutorial-transactions.html).
 Whole-batch parsing and stopping at the first execution error are also described

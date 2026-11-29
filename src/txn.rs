@@ -1,7 +1,8 @@
 //! Snapshot-isolated transactions with durable commit records.
 //!
-//! Transaction ids identify attempts and are persisted at `begin`, so a crash
-//! cannot cause reuse. Commit timestamps define visibility and are assigned
+//! Write transaction ids identify attempts and are persisted at `begin`, so a
+//! crash cannot cause reuse. Read snapshots only register an in-memory id.
+//! Commit timestamps define visibility and are assigned
 //! only while holding the store lock. Keeping these two counters separate is
 //! essential: transaction 1 may commit after transaction 2, and snapshots must
 //! follow commit order rather than allocation order.
@@ -193,6 +194,19 @@ impl MvccStore {
     }
 
     pub fn begin(&self) -> Result<Transaction, TxnError> {
+        self.begin_transaction(true)
+    }
+
+    /// Hold a snapshot for a read-only operation without touching the WAL.
+    pub(crate) fn with_snapshot<R>(
+        &self,
+        read: impl FnOnce(&Transaction) -> R,
+    ) -> Result<R, TxnError> {
+        let txn = self.begin_transaction(false)?;
+        Ok(read(&txn))
+    }
+
+    fn begin_transaction(&self, durable: bool) -> Result<Transaction, TxnError> {
         let mut inner = self.lock()?;
         let id = inner.next_txn;
         inner.next_txn = inner
@@ -200,10 +214,12 @@ impl MvccStore {
             .checked_add(1)
             .ok_or_else(|| invalid("mvcc: transaction id exhausted"))?;
         let snapshot = inner.commit_ts;
-        inner
-            .wal
-            .append(&TxnRecord::Begin { txn: id, snapshot }.encode()?)?;
-        inner.wal.sync()?;
+        if durable {
+            inner
+                .wal
+                .append(&TxnRecord::Begin { txn: id, snapshot }.encode()?)?;
+            inner.wal.sync()?;
+        }
         inner.active.insert(id, snapshot);
         drop(inner);
         Ok(Transaction {
@@ -801,6 +817,41 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn read_snapshot_pins_old_versions_without_journaling() {
+        let path =
+            std::env::temp_dir().join(format!("nutdb-mvcc-read-snapshot-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let store = MvccStore::open(&path).unwrap();
+        let mut writer = store.begin().unwrap();
+        writer.set("key", "old").unwrap();
+        writer.commit().unwrap();
+        let original = fs::read(&path).unwrap();
+        store
+            .with_snapshot(|reader| {
+                assert_eq!(fs::read(&path).unwrap(), original);
+                let mut writer = store.begin().unwrap();
+                writer.set("key", "new").unwrap();
+                writer.commit().unwrap();
+                assert_eq!(store.gc().unwrap().versions_reclaimed, 0);
+                assert_eq!(reader.get("key").unwrap().as_deref(), Some("old"));
+            })
+            .unwrap();
+        assert_eq!(store.gc().unwrap().versions_reclaimed, 1);
+        assert_eq!(
+            store.get_at("key", u64::MAX).unwrap().as_deref(),
+            Some("new")
+        );
+        drop(store);
+        let reopened = MvccStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.get_at("key", u64::MAX).unwrap().as_deref(),
+            Some("new")
+        );
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn failed_rollback_to_poisoned_journal_cannot_commit() {
         let path = std::env::temp_dir().join(format!(
             "nutdb-mvcc-savepoint-failed-append-{}",
@@ -836,6 +887,7 @@ mod tests {
         assert!(writer.commit().is_err());
         let bytes = fs::read(&path).unwrap();
         assert!(clone.begin().is_err());
+        assert!(clone.with_snapshot(|_| ()).is_err());
         assert!(clone.get_at("uncertain", u64::MAX).is_err());
         assert!(clone.gc().is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
