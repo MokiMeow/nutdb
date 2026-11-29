@@ -77,6 +77,21 @@ best result rows. One join per query is supported.
 and [hash join plans](https://www.postgresql.org/docs/current/using-explain.html)
 describe the SQL and physical operators.
 
+### Inspect a primary-key join
+
+After the [SQL recovery walkthrough](../README.md#sql-recovery-after-an-error),
+run this in the same shell. This time the right input is `customers`, and the
+join looks up its primary key.
+
+```bash
+(cd "$demo" && "$nutdb" sql 'EXPLAIN SELECT orders.id, customers.name
+  FROM orders LEFT JOIN customers ON orders.customer_id = customers.id;')
+```
+
+```text
+IndexJoin(kind=LEFT, left=ORDERS, right=CUSTOMERS, on=ORDERS.CUSTOMER_ID=CUSTOMERS.ID) -> Project
+```
+
 ## Grouped queries
 
 ```sql
