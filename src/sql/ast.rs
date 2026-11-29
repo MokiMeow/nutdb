@@ -60,6 +60,25 @@ pub enum Expr {
 pub enum Projection {
     All,
     Columns(Vec<String>),
+    Aggregates(Vec<SelectItem>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aggregate {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectItem {
+    Column(String),
+    Aggregate {
+        kind: Aggregate,
+        column: Option<String>,
+        alias: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +86,15 @@ pub struct Select {
     pub table: String,
     pub projection: Projection,
     pub filter: Option<Expr>,
+    pub group_by: Vec<String>,
     pub order_by: Option<(String, bool)>,
     pub limit: Option<usize>,
+}
+
+impl Select {
+    pub fn is_grouped(&self) -> bool {
+        !self.group_by.is_empty() || matches!(self.projection, Projection::Aggregates(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

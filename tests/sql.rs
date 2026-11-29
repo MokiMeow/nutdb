@@ -34,6 +34,154 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn grouped_aggregates_use_the_transaction_view_and_sort_by_alias() {
+    let dir = TempDir::new("grouped-aggregates");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT);
+         INSERT INTO orders (id, region, amount) VALUES (1, 'east', 7);
+         INSERT INTO orders (id, region, amount) VALUES (2, 'east', NULL);
+         INSERT INTO orders (id, region, amount) VALUES (3, 'west', 9);
+         BEGIN;
+         UPDATE orders SET amount = 12 WHERE id = 1;
+         DELETE FROM orders WHERE id = 3;
+         INSERT INTO orders (id, region, amount) VALUES (4, NULL, 17);
+         INSERT INTO orders (id, region, amount) VALUES (5, NULL, -3);",
+    )
+    .unwrap();
+    let query = "SELECT region, COUNT(*), COUNT(amount), SUM(amount) AS total,
+                 MIN(amount), MAX(amount) FROM orders WHERE id > 0
+                 GROUP BY region ORDER BY total DESC LIMIT 2;";
+    let result = sql.execute(query).unwrap();
+    assert_eq!(
+        rows(&result[0]),
+        (
+            &[
+                "REGION",
+                "COUNT(*)",
+                "COUNT(AMOUNT)",
+                "TOTAL",
+                "MIN(AMOUNT)",
+                "MAX(AMOUNT)"
+            ]
+            .map(str::to_owned)[..],
+            &[
+                vec![
+                    Value::Null,
+                    Value::Integer(2),
+                    Value::Integer(2),
+                    Value::Integer(14),
+                    Value::Integer(-3),
+                    Value::Integer(17)
+                ],
+                vec![
+                    Value::Text("east".to_owned()),
+                    Value::Integer(2),
+                    Value::Integer(1),
+                    Value::Integer(12),
+                    Value::Integer(12),
+                    Value::Integer(12)
+                ],
+            ][..]
+        )
+    );
+    let plan = sql.execute(&format!("EXPLAIN {query}")).unwrap();
+    assert_eq!(plan[0], SqlResult::Explain(
+        "Scan(table=ORDERS) -> Filter -> Aggregate(group_by=REGION) -> Project -> Sort(TOTAL DESC) -> Limit(2)".to_owned()
+    ));
+    sql.execute("ROLLBACK;").unwrap();
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let base = reopened.execute(query).unwrap();
+    assert_eq!(rows(&base[0]).1[0][0], Value::Text("west".to_owned()));
+    assert_eq!(rows(&base[0]).1[1][3], Value::Integer(7));
+}
+
+#[test]
+fn aggregate_empty_inputs_and_primary_key_lookups() {
+    let dir = TempDir::new("aggregate-empty");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    let out = sql
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, note TEXT, score INT);
+         SELECT COUNT(*), COUNT(score), SUM(score), MIN(note), MAX(score) FROM t;
+         SELECT note, COUNT(*) FROM t GROUP BY note;
+         INSERT INTO t (id, note) VALUES (1, 'one');
+         SELECT COUNT(*), COUNT(score), SUM(score), MIN(note), MAX(score) FROM t WHERE id = 1;
+         EXPLAIN SELECT COUNT(*) FROM t WHERE id = 2;
+         SELECT COUNT(*) FROM t WHERE id = 2;",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&out[1]).1,
+        &[vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Null,
+            Value::Null,
+            Value::Null
+        ]]
+    );
+    assert!(rows(&out[2]).1.is_empty());
+    assert_eq!(
+        rows(&out[4]).1,
+        &[vec![
+            Value::Integer(1),
+            Value::Integer(0),
+            Value::Null,
+            Value::Text("one".to_owned()),
+            Value::Null
+        ]]
+    );
+    assert_eq!(
+        out[5],
+        SqlResult::Explain(
+            "IndexLookup(table=T, primary_key=2) -> Filter -> Aggregate(group_by=) -> Project"
+                .to_owned()
+        )
+    );
+    assert_eq!(rows(&out[6]).1, &[vec![Value::Integer(0)]]);
+}
+
+#[test]
+fn aggregate_binding_errors_and_checked_sum() {
+    let dir = TempDir::new("aggregate-boundary");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, label TEXT, score INT);
+         INSERT INTO t (id, label, score) VALUES (1, 'a', 9223372036854775807);
+         INSERT INTO t (id, label, score) VALUES (2, 'b', 1);",
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("SELECT SUM(score) FROM t;", "SUM exceeds"),
+        ("SELECT id, COUNT(*) FROM t;", "must appear in GROUP BY"),
+        (
+            "EXPLAIN SELECT SUM(label) FROM t;",
+            "SUM requires an integer",
+        ),
+        ("SELECT COUNT(*) FROM t GROUP BY missing;", "unknown column"),
+        (
+            "SELECT COUNT(*) FROM t ORDER BY missing;",
+            "unknown aggregate output",
+        ),
+    ] {
+        assert!(sql
+            .execute(query)
+            .unwrap_err()
+            .to_string()
+            .contains(expected));
+    }
+    let out = sql
+        .execute(
+            "INSERT INTO t (id, label, score) VALUES (3, 'c', -1);
+         SELECT SUM(score) FROM t;",
+        )
+        .unwrap();
+    assert_eq!(rows(&out[1]).1, &[vec![Value::Integer(i64::MAX)]]);
+}
+
+#[test]
 fn top_n_matches_a_stable_full_sort_with_private_writes_and_nulls() {
     let dir = TempDir::new("top-n");
     let mut sql = SqlEngine::open(dir.wal()).unwrap();

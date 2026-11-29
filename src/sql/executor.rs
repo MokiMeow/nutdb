@@ -18,6 +18,7 @@ use crate::catalog::{
 };
 use crate::txn::{MvccStore, Transaction, TxnError};
 
+use super::aggregate::GroupedQuery;
 use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
 use super::parser::parse;
 use super::plan::{plan_select, Access, Plan};
@@ -156,6 +157,9 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
         Statement::Delete { table, filter } => delete(txn, &table, filter),
         Statement::Explain(select) => {
             let schema = load_schema(txn, &select.table)?;
+            if select.is_grouped() {
+                GroupedQuery::bind(&select, &schema)?;
+            }
             Ok(SqlResult::Explain(
                 plan_select(&select, &schema).to_string(),
             ))
@@ -200,6 +204,11 @@ fn insert(
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     let schema = load_schema(txn, &select.table)?;
     let plan = plan_select(select, &schema);
+    if select.is_grouped() {
+        let mut grouped = GroupedQuery::bind(select, &schema)?;
+        visit_matching_rows(txn, &schema, &plan, |row| grouped.push(&row))?;
+        return grouped.finish();
+    }
     if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
         let index = schema
             .column_index(column)
@@ -271,8 +280,8 @@ fn top_rows(
 ) -> io::Result<Vec<Row>> {
     let mut heap = BinaryHeap::new();
     let mut ordinal = 0;
-    let mut consider = |row: Row| -> io::Result<()> {
-        if !matches_filter(plan.select.filter.as_ref(), &row, schema)? || limit == 0 {
+    visit_matching_rows(txn, schema, plan, |row| {
+        if limit == 0 {
             return Ok(());
         }
         let key = row[index].clone();
@@ -292,6 +301,25 @@ fn top_rows(
             }
         }
         Ok(())
+    })?;
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, row)| row)
+        .collect())
+}
+
+fn visit_matching_rows(
+    txn: &Transaction,
+    schema: &Schema,
+    plan: &Plan,
+    mut visit: impl FnMut(Row) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut consider = |row: Row| {
+        if matches_filter(plan.select.filter.as_ref(), &row, schema)? {
+            visit(row)?;
+        }
+        Ok(())
     };
     if matches!(plan.access, Access::FullScan) {
         txn.visit_prefix(&row_prefix(&schema.name), |_, encoded| {
@@ -303,11 +331,7 @@ fn top_rows(
             consider(row)?;
         }
     }
-    Ok(heap
-        .into_sorted_vec()
-        .into_iter()
-        .map(|(_, _, row)| row)
-        .collect())
+    Ok(())
 }
 
 fn update(
@@ -414,6 +438,7 @@ impl RowSource for FilterSource {
 
 fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<String>, Vec<usize>)> {
     match projection {
+        Projection::Aggregates(_) => Err(input("sql: aggregate projection requires grouping")),
         Projection::All => Ok((
             schema
                 .columns

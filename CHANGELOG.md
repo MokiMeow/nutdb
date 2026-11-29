@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Streaming COUNT, SUM, MIN, and MAX with GROUP BY, alias ordering, and an
+  Aggregate stage in EXPLAIN.
+
 - Bounded TopN sorting for `ORDER BY ... LIMIT`, visible in `EXPLAIN` and
   fed directly by the ordered MVCC scan.
 

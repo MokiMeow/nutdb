@@ -61,7 +61,14 @@ impl fmt::Display for Plan {
         if self.select.filter.is_some() {
             write!(formatter, " -> Filter")?;
         }
-        if let (Some((column, ascending)), Some(limit)) = (&self.select.order_by, self.select.limit)
+        if self.select.is_grouped() {
+            write!(
+                formatter,
+                " -> Aggregate(group_by={})",
+                self.select.group_by.join(",")
+            )?;
+        } else if let (Some((column, ascending)), Some(limit)) =
+            (&self.select.order_by, self.select.limit)
         {
             let direction = if *ascending { "ASC" } else { "DESC" };
             return write!(

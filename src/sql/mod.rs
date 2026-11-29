@@ -1,5 +1,6 @@
 //! SQL frontend, planner, and iterator-style executor.
 
+mod aggregate;
 pub mod ast;
 pub mod executor;
 pub mod lexer;

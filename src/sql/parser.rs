@@ -3,7 +3,8 @@
 use std::io;
 
 use super::ast::{
-    BinaryOp, ColumnDef, DataType, Expr, Projection, Select, Statement, Value,
+    Aggregate, BinaryOp, ColumnDef, DataType, Expr, Projection, Select, SelectItem, Statement,
+    Value,
 };
 use super::lexer::{error, lex, Token, TokenKind};
 
@@ -126,7 +127,7 @@ impl Parser {
         let projection = if self.consume_simple(&TokenKind::Star) {
             Projection::All
         } else {
-            Projection::Columns(self.identifier_list_until_word("FROM")?)
+            self.select_items()?
         };
         self.expect_word("FROM")?;
         let table = self.identifier()?;
@@ -135,6 +136,16 @@ impl Parser {
         } else {
             None
         };
+        let mut group_by = Vec::new();
+        if self.consume_word("GROUP") {
+            self.expect_word("BY")?;
+            loop {
+                group_by.push(self.identifier()?);
+                if !self.consume_simple(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         let order_by = if self.consume_word("ORDER") {
             self.expect_word("BY")?;
             let column = self.identifier()?;
@@ -161,6 +172,7 @@ impl Parser {
             table,
             projection,
             filter,
+            group_by,
             order_by,
             limit,
         })
@@ -295,16 +307,56 @@ impl Parser {
         Ok(names)
     }
 
-    fn identifier_list_until_word(&mut self, word: &str) -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
+    fn select_items(&mut self) -> io::Result<Projection> {
+        let mut items = Vec::new();
         loop {
-            names.push(self.identifier()?);
-            if self.check_word(word) {
+            let pos = self.peek().pos;
+            let name = self.identifier()?;
+            let item = if self.consume_simple(&TokenKind::LeftParen) {
+                let kind = match name.as_str() {
+                    "COUNT" => Aggregate::Count,
+                    "SUM" => Aggregate::Sum,
+                    "MIN" => Aggregate::Min,
+                    "MAX" => Aggregate::Max,
+                    _ => return Err(error(pos, "unknown aggregate function")),
+                };
+                let column = if kind == Aggregate::Count && self.consume_simple(&TokenKind::Star) {
+                    None
+                } else {
+                    Some(self.identifier()?)
+                };
+                self.expect_simple(TokenKind::RightParen, "')'")?;
+                let alias = if self.consume_word("AS") {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                SelectItem::Aggregate {
+                    kind,
+                    column,
+                    alias,
+                }
+            } else {
+                SelectItem::Column(name)
+            };
+            items.push(item);
+            if self.check_word("FROM") {
                 break;
             }
             self.expect_simple(TokenKind::Comma, "','")?;
         }
-        Ok(names)
+        if items
+            .iter()
+            .all(|item| matches!(item, SelectItem::Column(_)))
+        {
+            let names = items.into_iter().filter_map(|item| match item {
+                SelectItem::Column(name) => Some(name),
+                _ => None,
+            });
+            Ok(Projection::Columns(names.collect()))
+        } else {
+            Ok(Projection::Aggregates(items))
+        }
     }
 
     fn identifier(&mut self) -> io::Result<String> {

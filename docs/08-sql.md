@@ -26,8 +26,31 @@ This follows the bounded-heap approach in
 [PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
 
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
-implemented, and `WHERE` retains only true. `IS NULL`, joins, aggregates, and
+implemented, and `WHERE` retains only true. `IS NULL`, joins, and
 secondary indexes remain future work.
+
+## Grouped queries
+
+```sql
+SELECT region, COUNT(*), COUNT(amount), SUM(amount) AS total,
+       MIN(amount), MAX(amount)
+FROM orders WHERE id > 0
+GROUP BY region ORDER BY total DESC LIMIT 3;
+```
+
+`EXPLAIN` shows an `Aggregate` stage after filtering. The executor reads
+visible values directly from the transaction snapshot and retains one
+accumulator per group. NULL grouping keys belong to the same group.
+Every projected ordinary column must appear in `GROUP BY`. Aggregate
+results can be named with `AS` for `ORDER BY`.
+
+`COUNT(*)` counts rows, and `COUNT(column)` counts non-NULL values.
+`SUM` accepts integer columns and reports an error if the result exceeds
+the signed 64-bit range. `SUM`, `MIN`, and `MAX` ignore NULL values and
+return NULL when none remain. Without `GROUP BY`, an aggregate query
+returns one row even for empty input. A grouped empty input returns no rows.
+These semantics follow [PostgreSQL aggregate functions](https://www.postgresql.org/docs/current/functions-aggregate.html)
+and the [GROUP BY pipeline](https://www.postgresql.org/docs/current/queries-table-expressions.html).
 
 ## Transactions and errors
 
