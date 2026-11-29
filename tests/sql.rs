@@ -278,6 +278,88 @@ fn upsert_validates_conflict_bindings_before_insert() {
 }
 
 #[test]
+fn returning_projects_inserted_updated_and_deleted_rows() {
+    let dir = TempDir::new("returning-rows");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    let results = sql
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, value TEXT);
+             INSERT INTO t (id, value) VALUES (1, 'a') RETURNING value, id;
+             INSERT INTO t (id, value) VALUES (2, 'b') RETURNING *;
+             INSERT INTO t (id, value) VALUES (1, 'c')
+               ON CONFLICT (id) DO UPDATE SET value = excluded.value RETURNING id, value;
+             INSERT INTO t (id, value) VALUES (1, 'ignored')
+               ON CONFLICT DO NOTHING RETURNING value;
+             UPDATE t SET value = 'new' WHERE id >= 1 RETURNING id, value;
+             DELETE FROM t WHERE id = 2 RETURNING *;
+             EXPLAIN DELETE FROM t WHERE id = 1 RETURNING id;",
+        )
+        .unwrap();
+    let int = Value::Integer;
+    let text = |value: &str| Value::Text(value.into());
+    assert_eq!(rows(&results[1]).0, &["VALUE", "ID"]);
+    assert_eq!(rows(&results[1]).1, &[vec![text("a"), int(1)]]);
+    assert_eq!(rows(&results[2]).0, &["ID", "VALUE"]);
+    assert_eq!(rows(&results[2]).1, &[vec![int(2), text("b")]]);
+    assert_eq!(rows(&results[3]).1, &[vec![int(1), text("c")]]);
+    assert_eq!(rows(&results[4]).0, &["VALUE"]);
+    assert!(rows(&results[4]).1.is_empty());
+    assert_eq!(
+        rows(&results[5]).1,
+        &[vec![int(1), text("new")], vec![int(2), text("new")]]
+    );
+    assert_eq!(rows(&results[6]).1, &[vec![int(2), text("new")]]);
+    assert_eq!(
+        results[7],
+        SqlResult::Explain(
+            "IndexLookup(table=T, primary_key=1) -> Filter -> Delete -> Returning".into()
+        )
+    );
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let result = reopened.execute("SELECT * FROM t;").unwrap();
+    assert_eq!(rows(&result[0]).1, &[vec![int(1), text("new")]]);
+}
+
+#[test]
+fn returning_validates_columns_before_appending_and_keeps_savepoint_recovery() {
+    let dir = TempDir::new("returning-validation");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, value TEXT);
+         BEGIN; INSERT INTO t (id, value) VALUES (1, 'old'); SAVEPOINT retry;",
+    )
+    .unwrap();
+    let before = Wal::replay(dir.wal()).unwrap().records;
+    for statement in [
+        "INSERT INTO t (id) VALUES (2) RETURNING missing;",
+        "UPDATE t SET value = 'new' RETURNING missing;",
+        "DELETE FROM t WHERE id = 99 RETURNING missing;",
+        "EXPLAIN UPDATE t SET value = 'new' RETURNING missing;",
+    ] {
+        let error = sql.execute(statement).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown column 'MISSING'"),
+            "{error}"
+        );
+        assert_eq!(Wal::replay(dir.wal()).unwrap().records, before);
+        assert_requires_rollback(&mut sql, "COMMIT;");
+        sql.execute("ROLLBACK TO retry;").unwrap();
+    }
+    let output = sql
+        .execute("UPDATE t SET value = 'provisional' RETURNING value; ROLLBACK TO retry; COMMIT;")
+        .unwrap();
+    assert_eq!(
+        rows(&output[0]).1,
+        &[vec![Value::Text("provisional".into())]]
+    );
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let result = reopened.execute("SELECT value FROM t;").unwrap();
+    assert_eq!(rows(&result[0]).1, &[vec![Value::Text("old".into())]]);
+}
+
+#[test]
 fn null_predicates_and_not_compose_with_filters_and_left_joins() {
     let dir = TempDir::new("null-filter");
     let mut engine = SqlEngine::open(dir.wal()).unwrap();

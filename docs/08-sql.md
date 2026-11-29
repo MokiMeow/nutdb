@@ -116,6 +116,21 @@ ordinary commit conflict checks continue to apply. A rejected upsert
 follows the transaction and savepoint rules below.
 [SQLite UPSERT syntax and behavior](https://www.sqlite.org/lang_upsert.html)
 
+## Return changed rows
+
+```sql
+UPDATE orders SET amount = 25 WHERE id = 42 RETURNING id, amount;
+DELETE FROM orders WHERE id = 42 RETURNING *;
+```
+
+Use `RETURNING *` or a list of target columns on INSERT, UPDATE, and DELETE.
+Inserts, upserts, and updates return the resulting row. Deletes return the
+row that was removed. A no-op upsert or an empty match returns the selected
+columns with zero rows. The engine validates the projection before writing
+and buffers the result until the statement completes. Inside an explicit
+transaction the returned rows reflect pending changes.
+[SQLite RETURNING semantics](https://www.sqlite.org/lang_returning.html)
+
 ## Transactions and errors
 
 Without `BEGIN`, each statement is one transaction. An explicit transaction

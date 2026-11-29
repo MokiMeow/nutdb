@@ -156,6 +156,8 @@ impl SqlEngine {
 }
 
 fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlResult> {
+    let (statement, returning) = split_returning(statement);
+    let returning = returning.as_ref();
     match statement {
         Statement::CreateTable { table, columns } => {
             let schema = Schema {
@@ -177,20 +179,20 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
             table,
             columns,
             values,
-        } => insert(txn, &table, columns, values, None),
+        } => insert(txn, &table, columns, values, None, returning),
         Statement::Upsert {
             table,
             columns,
             values,
             conflict,
-        } => insert(txn, &table, columns, values, Some(conflict)),
+        } => insert(txn, &table, columns, values, Some(conflict), returning),
         Statement::Select(select) => select_rows(txn, &select),
         Statement::Update {
             table,
             assignments,
             filter,
-        } => update(txn, &table, assignments, filter),
-        Statement::Delete { table, filter } => delete(txn, &table, filter),
+        } => update(txn, &table, assignments, filter, returning),
+        Statement::Delete { table, filter } => delete(txn, &table, filter, returning),
         Statement::Explain(select) => {
             if let Some(join) = &select.join {
                 let plan = HashJoin::bind(txn, &select, join)?;
@@ -209,6 +211,7 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
             ))
         }
         Statement::ExplainMutation(mutation) => explain_mutation(txn, *mutation),
+        Statement::Returning { .. } => Err(input("sql: nested RETURNING clause")),
         Statement::Begin
         | Statement::Commit
         | Statement::Rollback
@@ -218,7 +221,18 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
     }
 }
 
+fn split_returning(statement: Statement) -> (Statement, Option<Projection>) {
+    match statement {
+        Statement::Returning {
+            mutation,
+            projection,
+        } => (*mutation, Some(projection)),
+        statement => (statement, None),
+    }
+}
+
 fn explain_mutation(txn: &Transaction, mutation: Statement) -> io::Result<SqlResult> {
+    let (mutation, returning) = split_returning(mutation);
     let (schema, filter, operation) = match mutation {
         Statement::Update {
             table,
@@ -232,12 +246,56 @@ fn explain_mutation(txn: &Transaction, mutation: Statement) -> io::Result<SqlRes
         Statement::Delete { table, filter } => (load_schema(txn, &table)?, filter, "Delete"),
         _ => return Err(input("sql: EXPLAIN mutation requires UPDATE or DELETE")),
     };
+    if let Some(projected) = &returning {
+        projection(&schema, projected)?;
+    }
     let access = mutation_access(filter.as_ref(), &schema)?;
     let scan = access.describe(&schema.name);
     let filter_stage = if filter.is_some() { " -> Filter" } else { "" };
+    let returning_stage = if returning.is_some() {
+        " -> Returning"
+    } else {
+        ""
+    };
     Ok(SqlResult::Explain(format!(
-        "{scan}{filter_stage} -> {operation}"
+        "{scan}{filter_stage} -> {operation}{returning_stage}"
     )))
+}
+
+struct MutationOutput {
+    projection: Option<(Vec<String>, Vec<usize>)>,
+    rows: Vec<Row>,
+    affected: usize,
+}
+
+impl MutationOutput {
+    fn bind(schema: &Schema, returning: Option<&Projection>) -> io::Result<Self> {
+        Ok(Self {
+            projection: returning
+                .map(|columns| projection(schema, columns))
+                .transpose()?,
+            rows: Vec::new(),
+            affected: 0,
+        })
+    }
+
+    fn record(&mut self, row: &[Value]) {
+        self.affected += 1;
+        if let Some((_, indexes)) = &self.projection {
+            self.rows
+                .push(indexes.iter().map(|index| row[*index].clone()).collect());
+        }
+    }
+
+    fn finish(self) -> SqlResult {
+        match self.projection {
+            Some((columns, _)) => SqlResult::Rows {
+                columns,
+                rows: self.rows,
+            },
+            None => SqlResult::Affected(self.affected),
+        }
+    }
 }
 
 fn insert(
@@ -246,8 +304,10 @@ fn insert(
     columns: Vec<String>,
     values: Vec<Value>,
     conflict: Option<ConflictClause>,
+    returning: Option<&Projection>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
+    let mut output = MutationOutput::bind(&schema, returning)?;
     if columns.len() != values.len() {
         return Err(input("sql: INSERT column/value count mismatch"));
     }
@@ -267,10 +327,13 @@ fn insert(
     let key = row_key(&schema, &row)?;
     let conflict = bind_conflict(conflict, &schema, &row)?;
     match txn.get(&key).map_err(txn_error)? {
-        None => txn.set(key, encode_row(&row)).map_err(txn_error)?,
+        None => {
+            txn.set(key, encode_row(&row)).map_err(txn_error)?;
+            output.record(&row);
+        }
         Some(encoded) => match conflict {
             BoundConflict::Error => return Err(input("sql: duplicate primary key")),
-            BoundConflict::Ignore => return Ok(SqlResult::Affected(0)),
+            BoundConflict::Ignore => {}
             BoundConflict::Update(assignments) => {
                 let mut existing = decode_row(&encoded, &schema)?;
                 for (index, value) in assignments {
@@ -281,10 +344,11 @@ fn insert(
                     return Err(input("sql: duplicate primary key"));
                 }
                 write_updated_row(txn, key, new_key, &existing)?;
+                output.record(&existing);
             }
         },
     }
-    Ok(SqlResult::Affected(1))
+    Ok(output.finish())
 }
 
 enum BoundConflict {
@@ -494,8 +558,10 @@ fn update(
     table: &str,
     assignments: Vec<(String, Value)>,
     filter: Option<Expr>,
+    returning: Option<&Projection>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
+    let mut output = MutationOutput::bind(&schema, returning)?;
     let assignments = bind_assignments(assignments, &schema)?;
     let access = mutation_access(filter.as_ref(), &schema)?;
     let mut changes = Vec::new();
@@ -521,11 +587,11 @@ fn update(
         }
     }
     // Semantic failures have been checked before appending any row record.
-    let affected = changes.len();
     for (old_key, new_key, row) in changes {
         write_updated_row(txn, old_key, new_key, &row)?;
+        output.record(&row);
     }
-    Ok(SqlResult::Affected(affected))
+    Ok(output.finish())
 }
 
 fn write_updated_row(
@@ -540,22 +606,28 @@ fn write_updated_row(
     txn.set(new_key, encode_row(row)).map_err(txn_error)
 }
 
-fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {
+fn delete(
+    txn: &mut Transaction,
+    table: &str,
+    filter: Option<Expr>,
+    returning: Option<&Projection>,
+) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
+    let mut output = MutationOutput::bind(&schema, returning)?;
     let access = mutation_access(filter.as_ref(), &schema)?;
     let mut keys = Vec::new();
     visit_accessed_rows(txn, &schema, &access, |key, encoded| {
         let row = decode_row(encoded, &schema)?;
         if matches_filter(filter.as_ref(), &row, &schema)? {
             keys.push(key.to_owned());
+            output.record(&row);
         }
         Ok(())
     })?;
-    let affected = keys.len();
     for key in keys {
         txn.delete(key).map_err(txn_error)?;
     }
-    Ok(SqlResult::Affected(affected))
+    Ok(output.finish())
 }
 
 fn visit_accessed_rows(

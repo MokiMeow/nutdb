@@ -163,6 +163,10 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+    Returning {
+        mutation: Box<Statement>,
+        projection: Projection,
+    },
     Begin,
     Commit,
     Rollback,

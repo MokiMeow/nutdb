@@ -42,7 +42,8 @@ impl Parser {
         }
         if self.consume_word("INSERT") {
             self.expect_word("INTO")?;
-            return self.insert();
+            let statement = self.insert()?;
+            return self.returning(statement);
         }
         if let Some(statement) = self.query_statement()? {
             return Ok(statement);
@@ -84,13 +85,34 @@ impl Parser {
             return self.select_after_keyword().map(Statement::Select).map(Some);
         }
         if self.consume_word("UPDATE") {
-            return self.update().map(Some);
+            let statement = self.update()?;
+            return self.returning(statement).map(Some);
         }
         if self.consume_word("DELETE") {
             self.expect_word("FROM")?;
-            return self.delete().map(Some);
+            let statement = self.delete()?;
+            return self.returning(statement).map(Some);
         }
         Ok(None)
+    }
+
+    fn returning(&mut self, mutation: Statement) -> io::Result<Statement> {
+        if !self.consume_word("RETURNING") {
+            return Ok(mutation);
+        }
+        let projection = if self.consume_simple(&TokenKind::Star) {
+            Projection::All
+        } else {
+            let mut columns = vec![self.identifier()?];
+            while self.consume_simple(&TokenKind::Comma) {
+                columns.push(self.identifier()?);
+            }
+            Projection::Columns(columns)
+        };
+        Ok(Statement::Returning {
+            mutation: Box::new(mutation),
+            projection,
+        })
     }
 
     fn create_table(&mut self) -> io::Result<Statement> {

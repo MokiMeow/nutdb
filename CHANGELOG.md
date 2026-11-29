@@ -8,6 +8,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Optional `RETURNING` projections for insert, upsert, update, and delete.
+
 - Primary-key upserts with `ON CONFLICT DO NOTHING` and `DO UPDATE`,
   including values from `excluded`.
 
