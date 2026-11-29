@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Local SQL REPL with savepoint recovery across failed inputs and scalar NULL
+  predicates for filtering, joins, updates and deletes.
+
 - Named savepoints in explicit transactions, with rollback of partial SQL
   statements and WAL recovery of the restored write set.
 

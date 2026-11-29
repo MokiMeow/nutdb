@@ -196,6 +196,7 @@ fn bind_columns(scope: &Schema, select: &mut Select) -> io::Result<()> {
 fn bind_expr(expr: &mut Expr, qualify: &impl Fn(&mut String) -> io::Result<()>) -> io::Result<()> {
     match expr {
         Expr::Column(name) => qualify(name),
+        Expr::Not(expr) | Expr::IsNull { expr, .. } => bind_expr(expr, qualify),
         Expr::Literal(_) => Ok(()),
         Expr::Binary { left, right, .. } => {
             bind_expr(left, qualify)?;

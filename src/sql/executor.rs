@@ -485,6 +485,15 @@ pub(super) fn matches_filter(
 fn eval(expr: &Expr, row: &[Value], schema: &Schema) -> io::Result<Value> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
+        Expr::Not(expr) => match eval(expr, row, schema)? {
+            Value::Boolean(value) => Ok(Value::Boolean(!value)),
+            Value::Null => Ok(Value::Null),
+            _ => Err(input("sql: NOT expects a boolean value")),
+        },
+        Expr::IsNull { expr, negated } => {
+            let is_null = eval(expr, row, schema)? == Value::Null;
+            Ok(Value::Boolean(is_null != *negated))
+        }
         Expr::Column(column) => {
             let index = schema
                 .column_index(column)

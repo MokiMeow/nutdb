@@ -197,6 +197,8 @@ flush completion, and NutDB cannot detect that.
 
 Local SQL supports two-table inner and left joins, grouped aggregates,
 and bounded ordered LIMIT. [SQL examples and plans](docs/08-sql.md).
+Use `cargo run --release -- sql --repl` for a local session with transaction
+recovery across input lines. [Savepoints and session behavior](docs/08-sql.md#local-sql-session).
 
 Failed disk writes are indeterminate and require close/recovery before further
 mutations. Failed statements inside explicit SQL transactions require

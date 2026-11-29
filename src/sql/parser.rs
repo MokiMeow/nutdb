@@ -276,15 +276,32 @@ impl Parser {
     }
 
     fn and(&mut self) -> io::Result<Expr> {
-        let mut expr = self.comparison()?;
+        let mut expr = self.negation()?;
         while self.consume_word("AND") {
             expr = Expr::Binary {
                 op: BinaryOp::And,
                 left: Box::new(expr),
-                right: Box::new(self.comparison()?),
+                right: Box::new(self.negation()?),
             };
         }
         Ok(expr)
+    }
+
+    fn negation(&mut self) -> io::Result<Expr> {
+        // The lexer also permits a legacy column named NOT. Operators or
+        // clause boundaries following it leave it in column position.
+        let has_operand = match self.tokens.get(self.offset + 1).map(|token| &token.kind) {
+            Some(TokenKind::Word(word)) => !matches!(
+                word.as_str(),
+                "AND" | "OR" | "IS" | "ORDER" | "GROUP" | "LIMIT"
+            ),
+            Some(TokenKind::LeftParen | TokenKind::Integer(_) | TokenKind::String(_)) => true,
+            _ => false,
+        };
+        if has_operand && self.consume_word("NOT") {
+            return Ok(Expr::Not(Box::new(self.negation()?)));
+        }
+        self.comparison()
     }
 
     fn comparison(&mut self) -> io::Result<Expr> {
@@ -298,16 +315,25 @@ impl Parser {
             TokenKind::Ge => Some(BinaryOp::Ge),
             _ => None,
         };
-        if let Some(op) = op {
+        let expr = if let Some(op) = op {
             self.offset += 1;
-            Ok(Expr::Binary {
+            Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(self.primary()?),
-            })
+            }
         } else {
-            Ok(left)
+            left
+        };
+        if self.consume_word("IS") {
+            let negated = self.consume_word("NOT");
+            self.expect_word("NULL")?;
+            return Ok(Expr::IsNull {
+                expr: Box::new(expr),
+                negated,
+            });
         }
+        Ok(expr)
     }
 
     fn primary(&mut self) -> io::Result<Expr> {
@@ -317,12 +343,8 @@ impl Parser {
             return Ok(expr);
         }
         match self.peek().kind.clone() {
-            TokenKind::Integer(_) | TokenKind::String(_) => {
-                Ok(Expr::Literal(self.literal()?))
-            }
-            TokenKind::Word(ref word)
-                if matches!(word.as_str(), "NULL" | "TRUE" | "FALSE") =>
-            {
+            TokenKind::Integer(_) | TokenKind::String(_) => Ok(Expr::Literal(self.literal()?)),
+            TokenKind::Word(ref word) if matches!(word.as_str(), "NULL" | "TRUE" | "FALSE") => {
                 Ok(Expr::Literal(self.literal()?))
             }
             TokenKind::Word(_) => Ok(Expr::Column(self.column_ref()?)),

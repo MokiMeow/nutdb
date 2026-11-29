@@ -1,7 +1,9 @@
 //! End-to-end SQL tests over the durable MVCC engine.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use nutdb::{SqlEngine, SqlResult, Value};
 
@@ -31,6 +33,98 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
         SqlResult::Rows { columns, rows } => (columns, rows),
         other => panic!("expected rows, got {other:?}"),
     }
+}
+
+#[test]
+fn null_predicates_and_not_compose_with_filters_and_left_joins() {
+    let dir = TempDir::new("null-filter");
+    let mut engine = SqlEngine::open(dir.wal()).unwrap();
+    let result = engine
+        .execute(
+            "CREATE TABLE a (id INT PRIMARY KEY, flag BOOL, score INT, not BOOL);
+         CREATE TABLE b (id INT PRIMARY KEY, owner INT);
+         INSERT INTO a (id, flag, score, not) VALUES (1, TRUE, 1, TRUE);
+         INSERT INTO a (id, flag, score, not) VALUES (2, FALSE, 2, FALSE);
+         INSERT INTO a (id, flag, score, not) VALUES (3, NULL, NULL, NULL);
+         INSERT INTO b (id, owner) VALUES (1, 1);
+         INSERT INTO b (id, owner) VALUES (2, 2);
+         SELECT id FROM a WHERE NOT flag;
+         SELECT id FROM a WHERE NOT score = 1 AND flag IS NOT NULL;
+         SELECT id FROM a WHERE score = 1 IS NULL;
+         SELECT id FROM a WHERE not IS NULL;
+         SELECT a.id FROM a LEFT JOIN b ON a.id = b.owner WHERE b.id IS NULL;
+         SELECT id FROM a WHERE NOT flag OR score IS NULL ORDER BY id;
+         UPDATE a SET score = 8 WHERE score IS NULL;
+         DELETE FROM a WHERE NOT flag;
+         SELECT id, score FROM a ORDER BY id;",
+        )
+        .unwrap();
+    let id = Value::Integer;
+    assert_eq!(rows(&result[7]).1, &[vec![id(2)]]);
+    assert_eq!(rows(&result[8]).1, &[vec![id(2)]]);
+    assert_eq!(rows(&result[9]).1, &[vec![id(3)]]);
+    assert_eq!(rows(&result[10]).1, &[vec![id(3)]]);
+    assert_eq!(rows(&result[11]).1, &[vec![id(3)]]);
+    assert_eq!(rows(&result[12]).1, &[vec![id(2)], vec![id(3)]]);
+    assert_eq!(
+        rows(&result[15]).1,
+        &[vec![id(1), id(1)], vec![id(3), id(8)]]
+    );
+    assert!(engine
+        .execute("SELECT id FROM a WHERE NOT 99;")
+        .unwrap_err()
+        .to_string()
+        .contains("NOT expects a boolean"));
+}
+
+#[test]
+fn sql_repl_can_recover_a_savepoint_and_close_without_committing_pending_work() {
+    let dir = TempDir::new("sql-repl-recovery");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nutdb"))
+        .args(["sql", "--repl"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"
+CREATE TABLE t (id INT PRIMARY KEY, score INT);
+INSERT INTO t (id, score) VALUES (1, 1);
+INSERT INTO t (id, score) VALUES (2, NULL);
+BEGIN;
+SAVEPOINT retry;
+UPDATE t SET id = 9;
+SELECT id FROM t;
+ROLLBACK TO retry;
+UPDATE t SET score = 8 WHERE score IS NULL;
+COMMIT;
+SELECT id, score FROM t ORDER BY id;
+BEGIN;
+DELETE FROM t WHERE id = 1;
+",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("ROLLBACK TO RETRY"));
+    let lines = stdout.lines().collect::<Vec<_>>();
+    assert!(lines
+        .windows(3)
+        .any(|window| window == ["ID | SCORE", "1 | 1", "2 | 8"]));
+    assert!(!stdout.contains("nutdb>"));
+    assert!(stderr.contains("duplicate primary key"));
+    assert!(stderr.contains("transaction is aborted"));
+    let mut reopened = SqlEngine::open(dir.0.join("data/nutdb.sql.wal")).unwrap();
+    let results = reopened.execute("SELECT COUNT(*) FROM t;").unwrap();
+    assert_eq!(rows(&results[0]).1, &[vec![Value::Integer(2)]]);
 }
 
 #[test]

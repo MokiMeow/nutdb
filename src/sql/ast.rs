@@ -49,6 +49,11 @@ pub enum BinaryOp {
 pub enum Expr {
     Column(String),
     Literal(Value),
+    Not(Box<Expr>),
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,

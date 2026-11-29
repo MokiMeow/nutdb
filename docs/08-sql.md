@@ -7,7 +7,8 @@ source → positioned tokens → AST → rule planner → pull executor → MVCC
 ```
 
 The lexer uppercases identifiers and keywords while preserving text literals.
-The recursive-descent parser gives `AND` tighter binding than `OR`. Every
+The recursive-descent parser applies comparison and NULL predicates before
+`NOT`, then `AND`, then `OR`. Every
 frontend error carries a byte offset.
 
 Catalog entries and rows are ordinary MVCC keys. Schemas record column names,
@@ -26,8 +27,10 @@ This follows the bounded-heap approach in
 [PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
 
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
-implemented, and `WHERE` retains only true. `IS NULL` and
-secondary indexes remain future work.
+implemented, and `WHERE` retains only true. `NOT NULL` evaluates to unknown.
+`IS NULL` and `IS NOT NULL` return a Boolean for any scalar value. Use a
+NULL predicate on the right primary key of a left join to select unmatched
+rows. [PostgreSQL scalar NULL predicates](https://www.postgresql.org/docs/current/functions-comparison.html).
 
 ## Join two tables
 
@@ -141,6 +144,16 @@ stops at its first error. Send recovery as a new call on the same
 `SqlEngine` when recovering from a failed batch. The final `COMMIT`
 persists only the restored write set.
 [PostgreSQL rollback to savepoint](https://www.postgresql.org/docs/current/sql-rollback-to.html).
+
+### Local SQL session
+
+Run `cargo run --release -- sql --repl` for a session backed by
+`data/nutdb.sql.wal`. Enter one statement or batch per line. The same
+transaction stays open across lines. A failing batch prints its original
+error and returns control to the session, so the next line can recover with
+`ROLLBACK TO` or `ROLLBACK`. Closing the session drops any uncommitted work.
+The same interface accepts piped input without prompts.
+[psql interactive error handling](https://www.postgresql.org/docs/current/app-psql.html).
 
 ### Multiple statements in one call
 
