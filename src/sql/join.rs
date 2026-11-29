@@ -1,6 +1,7 @@
 //! Snapshot joins. Bind columns before reading either input.
 
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::{fmt, io};
 
 use crate::catalog::{decode_row, load_schema, row_key_for_primary, row_prefix, Schema};
@@ -11,6 +12,8 @@ use super::executor::{input, matches_filter, txn_error};
 use super::plan::format_select_tail;
 
 type Row = Vec<Value>;
+const INDEX_MEMO_KEYS: usize = 64;
+const INDEX_MEMO_BYTES: usize = 64 * 1024;
 
 pub(super) struct JoinPlan {
     left: Schema,
@@ -85,15 +88,37 @@ impl JoinPlan {
         };
 
         if self.uses_index() {
+            // One statement reads one snapshot and overlay, so lookup misses
+            // are stable too. Stop learning new keys at either cache limit.
+            let mut memo: HashMap<Value, Option<Row>> = HashMap::new();
+            let mut bytes_left = INDEX_MEMO_BYTES;
             return txn
                 .visit_prefix_with_lookup(&row_prefix(&self.left.name), |_, encoded, lookup| {
                     let mut row = decode_row(encoded, &self.left)?;
                     let primary = &row[self.left_key];
                     if *primary != Value::Null {
-                        let key = row_key_for_primary(&self.right, primary)?;
-                        if let Some(encoded) = lookup.get(&key) {
-                            row.extend(decode_row(encoded, &self.right)?);
-                            return emit(row);
+                        if let Some(cached) = memo.get(primary) {
+                            if let Some(right) = cached {
+                                row.extend(right.iter().cloned());
+                                return emit(row);
+                            }
+                        } else {
+                            let key = row_key_for_primary(&self.right, primary)?;
+                            let right = lookup
+                                .get(&key)
+                                .map(|encoded| decode_row(encoded, &self.right))
+                                .transpose()?;
+                            if memo.len() < INDEX_MEMO_KEYS {
+                                let bytes = memo_bytes(primary, right.as_ref());
+                                if bytes <= bytes_left {
+                                    bytes_left -= bytes;
+                                    memo.insert(primary.clone(), right.clone());
+                                }
+                            }
+                            if let Some(right) = right {
+                                row.extend(right);
+                                return emit(row);
+                            }
                         }
                     }
                     if self.kind == JoinKind::Left {
@@ -132,6 +157,22 @@ impl JoinPlan {
 
     fn uses_index(&self) -> bool {
         self.right.columns[self.right_key].primary_key
+    }
+}
+
+fn memo_bytes(key: &Value, row: Option<&Row>) -> usize {
+    let text_bytes = |value: &Value| match value {
+        Value::Text(text) => text.len(),
+        _ => 0,
+    };
+    let bytes = text_bytes(key);
+    if let Some(row) = row {
+        row.iter().fold(
+            bytes.saturating_add(row.len().saturating_mul(size_of::<Value>())),
+            |total, value| total.saturating_add(text_bytes(value)),
+        )
+    } else {
+        bytes
     }
 }
 

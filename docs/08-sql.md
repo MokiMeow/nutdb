@@ -66,7 +66,10 @@ after matching, and grouping, ordering and LIMIT operate on the result.
 `EXPLAIN` shows `IndexJoin` when the right join column is its table's primary
 key. The executor streams the left input and looks up each non-NULL join key
 in the same transaction snapshot and private writes. This uses one lookup per
-eligible left row and avoids allocating a hash table for the right input.
+uncached key and avoids allocating a hash table for the right input. A
+statement can reuse hits and misses for up to 64 keys, with a 64 KiB budget
+for retained value arrays and text. After either limit, new keys use the
+ordinary lookup path. [PostgreSQL nested-loop memoization](https://www.postgresql.org/docs/current/runtime-config-query.html#GUC-ENABLE-MEMOIZE)
 Other equality joins use `HashJoin`, which builds a hash table over the right
 input and preserves duplicate right matches. An ordered LIMIT retains only the
 best result rows. One join per query is supported.
