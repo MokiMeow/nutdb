@@ -191,6 +191,93 @@ fn mutation_lookup_preserves_comparison_errors_only_on_visible_rows() {
 }
 
 #[test]
+fn upsert_resolves_against_pending_rows_and_survives_reopen() {
+    let dir = TempDir::new("upsert-reopen");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score INT, tag TEXT);
+         INSERT INTO t (id, name, score, tag) VALUES (1, 'old', 5, 'preserved');
+         BEGIN;",
+    )
+    .unwrap();
+    let before_ignore = Wal::replay(dir.wal()).unwrap().records;
+    assert_eq!(
+        sql.execute("INSERT INTO t (id, name) VALUES (1, 'ignored') ON CONFLICT DO NOTHING;")
+            .unwrap(),
+        [SqlResult::Affected(0)]
+    );
+    assert_eq!(Wal::replay(dir.wal()).unwrap().records, before_ignore);
+
+    let changes = sql
+        .execute(
+            "INSERT INTO t (id, name) VALUES (1, 'updated')
+               ON CONFLICT (id) DO UPDATE SET name = excluded.name, score = excluded.score;
+             INSERT INTO t (id, name, score) VALUES (2, 'new', 8)
+               ON CONFLICT (id) DO UPDATE SET score = 99;
+             INSERT INTO t (id) VALUES (2)
+               ON CONFLICT (id) DO UPDATE SET id = 3;",
+        )
+        .unwrap();
+    assert_eq!(changes, vec![SqlResult::Affected(1); 3]);
+    sql.execute("SAVEPOINT before_bad;").unwrap();
+    let before_error = Wal::replay(dir.wal()).unwrap().records;
+    let error = sql
+        .execute("INSERT INTO t (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET id = 1;")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate primary key"),
+        "{error}"
+    );
+    assert_eq!(Wal::replay(dir.wal()).unwrap().records, before_error);
+    assert_requires_rollback(&mut sql, "COMMIT;");
+    sql.execute("ROLLBACK TO before_bad; COMMIT;").unwrap();
+    drop(sql);
+
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let results = reopened.execute("SELECT * FROM t ORDER BY id;").unwrap();
+    let int = Value::Integer;
+    let text = |value: &str| Value::Text(value.into());
+    assert_eq!(
+        rows(&results[0]).1,
+        &[
+            vec![int(1), text("updated"), Value::Null, text("preserved")],
+            vec![int(3), text("new"), int(8), Value::Null],
+        ]
+    );
+}
+
+#[test]
+fn upsert_validates_conflict_bindings_before_insert() {
+    let dir = TempDir::new("upsert-binding");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT);")
+        .unwrap();
+    for (clause, message) in [
+        ("(name) DO NOTHING", "target must be the primary key"),
+        ("(missing) DO NOTHING", "unknown column 'MISSING'"),
+        ("DO UPDATE SET name = 'x'", "primary-key target"),
+        (
+            "(id) DO UPDATE SET name = excluded.missing",
+            "unknown column 'MISSING'",
+        ),
+        (
+            "(id) DO UPDATE SET name = excluded.id",
+            "EXCLUDED column has the wrong type",
+        ),
+        (
+            "(id) DO UPDATE SET name = 'a', name = 'b'",
+            "duplicate ON CONFLICT assignment",
+        ),
+    ] {
+        let statement = format!("INSERT INTO t (id) VALUES (1) ON CONFLICT {clause};");
+        let error = sql.execute(&statement).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let empty = sql.execute("SELECT * FROM t;").unwrap();
+    assert!(rows(&empty[0]).1.is_empty());
+}
+
+#[test]
 fn null_predicates_and_not_compose_with_filters_and_left_joins() {
     let dir = TempDir::new("null-filter");
     let mut engine = SqlEngine::open(dir.wal()).unwrap();

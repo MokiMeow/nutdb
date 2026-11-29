@@ -94,6 +94,28 @@ returns one row even for empty input. A grouped empty input returns no rows.
 These semantics follow [PostgreSQL aggregate functions](https://www.postgresql.org/docs/current/functions-aggregate.html)
 and the [GROUP BY pipeline](https://www.postgresql.org/docs/current/queries-table-expressions.html).
 
+## Insert or update by primary key
+
+```sql
+INSERT INTO orders (id, amount) VALUES (42, 20)
+ON CONFLICT (id) DO UPDATE SET amount = excluded.amount;
+
+INSERT INTO orders (id, amount) VALUES (42, 20)
+ON CONFLICT DO NOTHING;
+```
+
+An insert without a conflict affects one row. On a matching primary key,
+`DO NOTHING` affects zero rows, and `DO UPDATE` changes the named columns of
+the existing row. `excluded.column` reads from the proposed insert,
+including NULL for an omitted column. Assignments accept a literal or an
+`excluded.column` reference. A named conflict target must be the primary
+key. `DO UPDATE` requires that target.
+
+Upserts read the transaction's snapshot and its pending writes. The
+ordinary commit conflict checks continue to apply. A rejected upsert
+follows the transaction and savepoint rules below.
+[SQLite UPSERT syntax and behavior](https://www.sqlite.org/lang_upsert.html)
+
 ## Transactions and errors
 
 Without `BEGIN`, each statement is one transaction. An explicit transaction

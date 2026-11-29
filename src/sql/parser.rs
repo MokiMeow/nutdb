@@ -3,8 +3,8 @@
 use std::io;
 
 use super::ast::{
-    Aggregate, BinaryOp, ColumnDef, DataType, Expr, Join, JoinKind, Projection, Select, SelectItem, Statement,
-    Value,
+    Aggregate, BinaryOp, ColumnDef, ConflictAction, ConflictClause, ConflictValue, DataType, Expr,
+    Join, JoinKind, Projection, Select, SelectItem, Statement, Value,
 };
 use super::lexer::{error, lex, Token, TokenKind};
 
@@ -139,11 +139,50 @@ impl Parser {
             }
         }
         self.expect_simple(TokenKind::RightParen, "')'")?;
+        if self.consume_word("ON") {
+            return Ok(Statement::Upsert {
+                table,
+                columns,
+                values,
+                conflict: self.conflict_clause()?,
+            });
+        }
         Ok(Statement::Insert {
             table,
             columns,
             values,
         })
+    }
+
+    fn conflict_clause(&mut self) -> io::Result<ConflictClause> {
+        self.expect_word("CONFLICT")?;
+        let target = if self.consume_simple(&TokenKind::LeftParen) {
+            let column = self.identifier()?;
+            self.expect_simple(TokenKind::RightParen, "')'")?;
+            Some(column)
+        } else {
+            None
+        };
+        self.expect_word("DO")?;
+        let action = if self.consume_word("NOTHING") {
+            ConflictAction::Nothing
+        } else {
+            self.expect_word("UPDATE")?;
+            if target.is_none() {
+                return Err(self.expected("primary-key target for DO UPDATE"));
+            }
+            self.expect_word("SET")?;
+            ConflictAction::Update(self.assignments(Self::conflict_value)?)
+        };
+        Ok(ConflictClause { target, action })
+    }
+
+    fn conflict_value(&mut self) -> io::Result<ConflictValue> {
+        if self.consume_word("EXCLUDED") {
+            self.expect_simple(TokenKind::Dot, "'.' after EXCLUDED")?;
+            return self.identifier().map(ConflictValue::Excluded);
+        }
+        self.literal().map(ConflictValue::Literal)
     }
 
     fn select_after_keyword(&mut self) -> io::Result<Select> {
@@ -240,15 +279,7 @@ impl Parser {
     fn update(&mut self) -> io::Result<Statement> {
         let table = self.identifier()?;
         self.expect_word("SET")?;
-        let mut assignments = Vec::new();
-        loop {
-            let column = self.identifier()?;
-            self.expect_simple(TokenKind::Eq, "'='")?;
-            assignments.push((column, self.literal()?));
-            if !self.consume_simple(&TokenKind::Comma) {
-                break;
-            }
-        }
+        let assignments = self.assignments(Self::literal)?;
         let filter = if self.consume_word("WHERE") {
             Some(self.expr()?)
         } else {
@@ -259,6 +290,21 @@ impl Parser {
             assignments,
             filter,
         })
+    }
+
+    fn assignments<T>(
+        &mut self,
+        value: fn(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Vec<(String, T)>> {
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.identifier()?;
+            self.expect_simple(TokenKind::Eq, "'='")?;
+            assignments.push((column, value(self)?));
+            if !self.consume_simple(&TokenKind::Comma) {
+                return Ok(assignments);
+            }
+        }
     }
 
     fn delete(&mut self) -> io::Result<Statement> {

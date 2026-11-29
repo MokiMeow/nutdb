@@ -19,7 +19,10 @@ use crate::catalog::{
 use crate::txn::{MvccStore, Transaction, TxnError};
 
 use super::aggregate::GroupedQuery;
-use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
+use super::ast::{
+    BinaryOp, ConflictAction, ConflictClause, ConflictValue, Expr, Projection, Select, SqlResult,
+    Statement, Value,
+};
 use super::join::HashJoin;
 use super::parser::parse;
 use super::plan::{plan_access, plan_select, Access, Plan};
@@ -174,7 +177,13 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
             table,
             columns,
             values,
-        } => insert(txn, &table, columns, values),
+        } => insert(txn, &table, columns, values, None),
+        Statement::Upsert {
+            table,
+            columns,
+            values,
+            conflict,
+        } => insert(txn, &table, columns, values, Some(conflict)),
         Statement::Select(select) => select_rows(txn, &select),
         Statement::Update {
             table,
@@ -236,6 +245,7 @@ fn insert(
     table: &str,
     columns: Vec<String>,
     values: Vec<Value>,
+    conflict: Option<ConflictClause>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
     if columns.len() != values.len() {
@@ -255,11 +265,74 @@ fn insert(
         assigned[index] = true;
     }
     let key = row_key(&schema, &row)?;
-    if txn.get(&key).map_err(txn_error)?.is_some() {
-        return Err(input("sql: duplicate primary key"));
+    let conflict = bind_conflict(conflict, &schema, &row)?;
+    match txn.get(&key).map_err(txn_error)? {
+        None => txn.set(key, encode_row(&row)).map_err(txn_error)?,
+        Some(encoded) => match conflict {
+            BoundConflict::Error => return Err(input("sql: duplicate primary key")),
+            BoundConflict::Ignore => return Ok(SqlResult::Affected(0)),
+            BoundConflict::Update(assignments) => {
+                let mut existing = decode_row(&encoded, &schema)?;
+                for (index, value) in assignments {
+                    existing[index] = value;
+                }
+                let new_key = row_key(&schema, &existing)?;
+                if new_key != key && txn.get(&new_key).map_err(txn_error)?.is_some() {
+                    return Err(input("sql: duplicate primary key"));
+                }
+                write_updated_row(txn, key, new_key, &existing)?;
+            }
+        },
     }
-    txn.set(key, encode_row(&row)).map_err(txn_error)?;
     Ok(SqlResult::Affected(1))
+}
+
+enum BoundConflict {
+    Error,
+    Ignore,
+    Update(Vec<(usize, Value)>),
+}
+
+fn bind_conflict(
+    conflict: Option<ConflictClause>,
+    schema: &Schema,
+    proposed: &[Value],
+) -> io::Result<BoundConflict> {
+    let Some(conflict) = conflict else {
+        return Ok(BoundConflict::Error);
+    };
+    if let Some(target) = conflict.target {
+        if require_column(schema, &target)? != schema.primary_index() {
+            return Err(input("sql: ON CONFLICT target must be the primary key"));
+        }
+    }
+    let ConflictAction::Update(assignments) = conflict.action else {
+        return Ok(BoundConflict::Ignore);
+    };
+    let mut assigned = HashSet::new();
+    let assignments = assignments
+        .into_iter()
+        .map(|(column, expression)| {
+            let index = require_column(schema, &column)?;
+            let data_type = &schema.columns[index].data_type;
+            if !assigned.insert(index) {
+                return Err(input("sql: duplicate ON CONFLICT assignment"));
+            }
+            let value = match expression {
+                ConflictValue::Literal(value) => value,
+                ConflictValue::Excluded(column) => {
+                    let source = require_column(schema, &column)?;
+                    if &schema.columns[source].data_type != data_type {
+                        return Err(input("sql: EXCLUDED column has the wrong type"));
+                    }
+                    proposed[source].clone()
+                }
+            };
+            check_type(&value, data_type)?;
+            Ok((index, value))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(BoundConflict::Update(assignments))
 }
 
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
@@ -450,12 +523,21 @@ fn update(
     // Semantic failures have been checked before appending any row record.
     let affected = changes.len();
     for (old_key, new_key, row) in changes {
-        if new_key != old_key {
-            txn.delete(old_key).map_err(txn_error)?;
-        }
-        txn.set(new_key, encode_row(&row)).map_err(txn_error)?;
+        write_updated_row(txn, old_key, new_key, &row)?;
     }
     Ok(SqlResult::Affected(affected))
+}
+
+fn write_updated_row(
+    txn: &mut Transaction,
+    old_key: String,
+    new_key: String,
+    row: &[Value],
+) -> io::Result<()> {
+    if new_key != old_key {
+        txn.delete(old_key).map_err(txn_error)?;
+    }
+    txn.set(new_key, encode_row(row)).map_err(txn_error)
 }
 
 fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {

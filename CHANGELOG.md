@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Primary-key upserts with `ON CONFLICT DO NOTHING` and `DO UPDATE`,
+  including values from `excluded`.
+
 - Primary-key lookup for UPDATE and DELETE and non-executing EXPLAIN plans
   for both statements.
 

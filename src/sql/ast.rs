@@ -119,6 +119,24 @@ impl Select {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictClause {
+    pub target: Option<String>,
+    pub action: ConflictAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictAction {
+    Nothing,
+    Update(Vec<(String, ConflictValue)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictValue {
+    Literal(Value),
+    Excluded(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Statement {
     CreateTable {
         table: String,
@@ -128,6 +146,12 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Value>,
+    },
+    Upsert {
+        table: String,
+        columns: Vec<String>,
+        values: Vec<Value>,
+        conflict: ConflictClause,
     },
     Select(Select),
     Update {
