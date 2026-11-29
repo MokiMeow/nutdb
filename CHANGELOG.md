@@ -28,6 +28,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Set accepted cluster connections to blocking mode so reads wait for the
+  complete request frame on Windows as well as Linux.
+
 - Validate UPDATE and DELETE before writing row records, and resolve WHERE
   columns and UPDATE assignments even on empty tables.
 
