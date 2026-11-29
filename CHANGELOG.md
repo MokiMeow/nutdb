@@ -8,6 +8,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Named savepoints in explicit transactions, with rollback of partial SQL
+  statements and WAL recovery of the restored write set.
+
 - Two-table inner and left hash joins with qualified names, aliases, self-joins,
   grouped results, and bounded ordered limits.
 

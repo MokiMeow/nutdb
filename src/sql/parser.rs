@@ -61,7 +61,18 @@ impl Parser {
             return Ok(Statement::Commit);
         }
         if self.consume_word("ROLLBACK") {
+            if self.consume_word("TO") {
+                self.consume_word("SAVEPOINT");
+                return Ok(Statement::RollbackTo(self.identifier()?));
+            }
             return Ok(Statement::Rollback);
+        }
+        if self.consume_word("SAVEPOINT") {
+            return Ok(Statement::Savepoint(self.identifier()?));
+        }
+        if self.consume_word("RELEASE") {
+            self.consume_word("SAVEPOINT");
+            return Ok(Statement::Release(self.identifier()?));
         }
         if self.consume_word("EXPLAIN") {
             self.expect_word("SELECT")?;

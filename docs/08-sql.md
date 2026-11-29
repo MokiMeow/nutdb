@@ -87,16 +87,16 @@ Lexer/parser errors and failed data statements inside an explicit transaction
 put it into an **aborted, rollback-only state**. This includes read errors,
 duplicate primary keys, and wrong types. The same rule applies to a repeated
 `BEGIN`. The original error is returned to the caller. Subsequent statements,
-including reads, `BEGIN`, and `COMMIT`, fail with
+including reads, `BEGIN`, `RELEASE`, and `COMMIT`, fail with
 `sql: transaction is aborted; ROLLBACK required`.
 
-Use `ROLLBACK` to close that transaction. It discards **all**
+Use `ROLLBACK` to close that transaction, or `ROLLBACK TO` to recover an
+existing savepoint. A full `ROLLBACK` discards **all**
 changes since `BEGIN`, including earlier successful statements, newly created
 tables, and any rows already modified by the failing statement. For example,
 an `UPDATE` that changes the first row but encounters a duplicate primary key
 on the second cannot later be committed. Dropping the engine without rollback
 also leaves those writes uncommitted; reopening ignores them during WAL replay.
-No on-disk record format change is needed.
 
 For a table `t` with at least two rows, execute each line in a separate call:
 
@@ -113,10 +113,34 @@ The `UPDATE` fails because multiple rows cannot acquire the same primary key.
 The `COMMIT` is rejected. `ROLLBACK` discards the `INSERT` and every partial
 `UPDATE` write; the next `BEGIN` starts a new transaction.
 
-Savepoints are not implemented. `COMMIT` and `ROLLBACK` with no active transaction
+`COMMIT` and `ROLLBACK` with no active transaction
 return an error but do not prevent the next `BEGIN`. Storage errors from closing
 a transaction are propagated to the caller; the transaction handle is consumed
 even on failure, so a failed `COMMIT` cannot be retried on that handle.
+
+### Savepoints
+
+```sql
+BEGIN;
+UPDATE t SET value = 'keep' WHERE id = 1;
+SAVEPOINT provisional;
+UPDATE t SET value = 'discard' WHERE id = 2;
+ROLLBACK TO provisional;
+RELEASE SAVEPOINT provisional;
+COMMIT;
+```
+
+`SAVEPOINT` names the current private writes, including schema changes.
+`ROLLBACK TO` restores that view and clears the transaction's failed state.
+The target marker remains available for another rollback. `RELEASE` drops
+the named marker while keeping its writes. Both commands remove younger
+markers. Repeated names select the most recent marker.
+
+The statements require an explicit transaction. A failed SQL batch
+stops at its first error. Send recovery as a new call on the same
+`SqlEngine` when recovering from a failed batch. The final `COMMIT`
+persists only the restored write set.
+[PostgreSQL rollback to savepoint](https://www.postgresql.org/docs/current/sql-rollback-to.html).
 
 ### Multiple statements in one call
 
@@ -128,7 +152,7 @@ was already open, it becomes aborted even if the malformed batch started with
 After successful parsing, execution stops at the first error. Later statements
 are not attempted, even a trailing `ROLLBACK`. Thus
 `BEGIN; <failing statement>; ROLLBACK;` leaves an aborted transaction that needs
-a new call containing `ROLLBACK`. Likewise, `COMMIT; ROLLBACK;` cannot recover an
+a new call containing `ROLLBACK` or a valid `ROLLBACK TO`. Likewise, `COMMIT; ROLLBACK;` cannot recover an
 already aborted transaction because the rejected `COMMIT` stops the batch.
 A valid batch beginning with `ROLLBACK` can then start and complete a new
 transaction.
@@ -144,6 +168,5 @@ The rollback-only rule follows the transaction-error model described in
 [PostgreSQL's transaction tutorial](https://www.postgresql.org/docs/current/tutorial-transactions.html).
 Whole-batch parsing and stopping at the first execution error are also described
 in its [query-message documentation](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT).
-This is not full PostgreSQL compatibility: nutdb requires an explicit `ROLLBACK`
-after failure, rejects nested `BEGIN`, and preserves per-statement autocommit
-rather than PostgreSQL's implicit transaction for a multi-statement query.
+nutdb requires explicit rollback after failure and preserves per-statement
+autocommit for multi-statement inputs. Use savepoints for nested scopes.

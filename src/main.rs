@@ -157,6 +157,9 @@ fn sql(source: &str) -> io::Result<()> {
             SqlResult::Begun => println!("BEGIN"),
             SqlResult::Committed => println!("COMMIT"),
             SqlResult::RolledBack => println!("ROLLBACK"),
+            SqlResult::Saved(name) => println!("SAVEPOINT {name}"),
+            SqlResult::RolledBackTo(name) => println!("ROLLBACK TO {name}"),
+            SqlResult::Released(name) => println!("RELEASE {name}"),
             SqlResult::Explain(plan) => println!("{plan}"),
         }
     }

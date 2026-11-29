@@ -46,7 +46,7 @@ impl SqlEngine {
 
     /// Parse the entire batch, then execute statements until the first error.
     /// A parse or data-statement error in an explicit transaction requires a
-    /// separate `ROLLBACK` before any other statement (including `COMMIT`).
+    /// separate `ROLLBACK` or `ROLLBACK TO` before other statements.
     pub fn execute(&mut self, source: &str) -> io::Result<Vec<SqlResult>> {
         let result = self.execute_batch(source);
         if result.is_err() {
@@ -70,7 +70,7 @@ impl SqlEngine {
 
     fn execute_statement(&mut self, statement: Statement) -> io::Result<SqlResult> {
         if self.active.as_ref().is_some_and(|active| active.failed)
-            && !matches!(statement, Statement::Rollback)
+            && !matches!(statement, Statement::Rollback | Statement::RollbackTo(_))
         {
             return Err(input("sql: transaction is aborted; ROLLBACK required"));
         }
@@ -101,8 +101,34 @@ impl SqlEngine {
                 active.txn.abort().map_err(txn_error)?;
                 Ok(SqlResult::RolledBack)
             }
+            Statement::Savepoint(name) => {
+                self.explicit_transaction()?
+                    .txn
+                    .savepoint(&name)
+                    .map_err(txn_error)?;
+                Ok(SqlResult::Saved(name))
+            }
+            Statement::RollbackTo(name) => {
+                let active = self.explicit_transaction()?;
+                active.txn.rollback_to(&name).map_err(txn_error)?;
+                active.failed = false;
+                Ok(SqlResult::RolledBackTo(name))
+            }
+            Statement::Release(name) => {
+                self.explicit_transaction()?
+                    .txn
+                    .release_savepoint(&name)
+                    .map_err(txn_error)?;
+                Ok(SqlResult::Released(name))
+            }
             other => self.with_transaction(|txn| execute_data(txn, other)),
         }
+    }
+
+    fn explicit_transaction(&mut self) -> io::Result<&mut ExplicitTransaction> {
+        self.active
+            .as_mut()
+            .ok_or_else(|| input("sql: no active transaction"))
     }
 
     fn with_transaction<T>(
@@ -172,9 +198,12 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
                 plan_select(&select, &schema).to_string(),
             ))
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback => {
-            Err(input("sql: internal transaction dispatch error"))
-        }
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::RollbackTo(_)
+        | Statement::Release(_) => Err(input("sql: internal transaction dispatch error")),
     }
 }
 

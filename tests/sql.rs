@@ -34,6 +34,55 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn rollback_to_savepoint_recovers_failed_statement_and_discards_partial_ddl_and_writes() {
+    let dir = TempDir::new("sql-savepoint");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, score INT);
+         INSERT INTO t (id, score) VALUES (1, 1);
+         INSERT INTO t (id, score) VALUES (2, 2);
+         BEGIN; UPDATE t SET score = 11 WHERE id = 1; SAVEPOINT retry;
+         CREATE TABLE scratch (id INT PRIMARY KEY);",
+    )
+    .unwrap();
+    assert!(sql
+        .execute("UPDATE t SET id = 9;")
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate primary key"));
+    assert!(sql
+        .execute("COMMIT;")
+        .unwrap_err()
+        .to_string()
+        .contains("aborted"));
+    assert!(sql
+        .execute("RELEASE SAVEPOINT retry;")
+        .unwrap_err()
+        .to_string()
+        .contains("aborted"));
+    let restored = sql
+        .execute(
+            "ROLLBACK TO SAVEPOINT retry; SELECT * FROM t ORDER BY id;
+         DELETE FROM t WHERE id = 2; ROLLBACK TO retry;
+         RELEASE SAVEPOINT retry; COMMIT;",
+        )
+        .unwrap();
+    assert_eq!(restored[0], SqlResult::RolledBackTo("RETRY".to_owned()));
+    let value = Value::Integer;
+    let expected = [vec![value(1), value(11)], vec![value(2), value(2)]];
+    assert_eq!(rows(&restored[1]).1, &expected);
+    drop(sql);
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let queried = reopened.execute("SELECT * FROM t ORDER BY id;").unwrap();
+    assert_eq!(rows(&queried[0]).1, &expected);
+    assert!(reopened
+        .execute("SELECT * FROM scratch;")
+        .unwrap_err()
+        .to_string()
+        .contains("unknown table"));
+}
+
+#[test]
 fn hash_joins_keep_duplicate_matches_and_null_extend_unmatched_rows() {
     let dir = TempDir::new("hash-join");
     let mut sql = SqlEngine::open(dir.wal()).unwrap();

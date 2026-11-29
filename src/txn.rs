@@ -14,10 +14,14 @@
 //! Delete: [0x12][txn:u64][klen:u32][key]
 //! Commit: [0x13][txn:u64][commit_ts:u64]
 //! Abort:  [0x14][txn:u64]
+//! Forget: [0x15][txn:u64][klen:u32][key]
 //! ```
 //!
 //! Writes precede the commit record. Recovery buffers them and applies the
 //! batch only if it later sees an intact commit record.
+//! Savepoint rollback appends compensating Set/Delete records for previous
+//! private versions and Forget records for keys absent from the earlier
+//! overlay. Forget removes a pending write without producing a tombstone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -35,6 +39,7 @@ const TAG_SET: u8 = 0x11;
 const TAG_DELETE: u8 = 0x12;
 const TAG_COMMIT: u8 = 0x13;
 const TAG_ABORT: u8 = 0x14;
+const TAG_FORGET: u8 = 0x15;
 
 #[derive(Clone)]
 pub struct MvccStore {
@@ -54,7 +59,21 @@ pub struct Transaction {
     id: u64,
     snapshot: u64,
     writes: BTreeMap<String, Option<String>>,
+    savepoints: Vec<Savepoint>,
+    undo: Vec<UndoWrite>,
     finished: bool,
+}
+
+struct Savepoint {
+    name: String,
+    undo_start: usize,
+}
+
+struct UndoWrite {
+    key: String,
+    // None means the key was absent from the private overlay. Some(None)
+    // means the overlay contained a tombstone.
+    previous: Option<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -112,6 +131,16 @@ impl MvccStore {
                     ensure_begun(&begun, txn)?;
                     pending.entry(txn).or_default().insert(key, None);
                 }
+                TxnRecord::Forget { txn, key } => {
+                    ensure_begun(&begun, txn)?;
+                    if pending
+                        .get_mut(&txn)
+                        .and_then(|writes| writes.remove(&key))
+                        .is_none()
+                    {
+                        return Err(invalid("mvcc: forget requires a pending write"));
+                    }
+                }
                 TxnRecord::Commit {
                     txn,
                     commit_ts: timestamp,
@@ -167,6 +196,8 @@ impl MvccStore {
             id,
             snapshot,
             writes: BTreeMap::new(),
+            savepoints: Vec::new(),
+            undo: Vec::new(),
             finished: false,
         })
     }
@@ -315,7 +346,8 @@ impl Transaction {
             }
             .encode()?,
         )?;
-        self.writes.insert(key, Some(value));
+        drop(inner);
+        self.record_write(key, Some(value));
         Ok(())
     }
 
@@ -330,8 +362,108 @@ impl Transaction {
             }
             .encode()?,
         )?;
-        self.writes.insert(key, None);
+        drop(inner);
+        self.record_write(key, None);
         Ok(())
+    }
+
+    /// Mark the current private write overlay for a partial rollback.
+    pub fn savepoint(&mut self, name: impl Into<String>) -> Result<(), TxnError> {
+        self.ensure_open()?;
+        let name = name.into();
+        if name.is_empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "mvcc: empty savepoint name").into(),
+            );
+        }
+        self.savepoints.push(Savepoint {
+            name,
+            undo_start: self.undo.len(),
+        });
+        Ok(())
+    }
+
+    /// Restore a savepoint and discard its younger markers. Keep the target.
+    pub fn rollback_to(&mut self, name: &str) -> Result<(), TxnError> {
+        let index = self.savepoint_index(name)?;
+        let undo_start = self.savepoints[index].undo_start;
+        let mut restored = BTreeMap::new();
+        for entry in &self.undo[undo_start..] {
+            // The first write after the marker captured the value to restore.
+            restored
+                .entry(entry.key.as_str())
+                .or_insert(&entry.previous);
+        }
+        restored.retain(|key, previous| self.writes.get(*key) != previous.as_ref());
+
+        let mut inner = self.store.lock()?;
+        for (&key, &previous) in &restored {
+            let record = match previous {
+                Some(Some(value)) => TxnRecord::Set {
+                    txn: self.id,
+                    key: key.to_owned(),
+                    value: value.clone(),
+                },
+                Some(None) => TxnRecord::Delete {
+                    txn: self.id,
+                    key: key.to_owned(),
+                },
+                None => TxnRecord::Forget {
+                    txn: self.id,
+                    key: key.to_owned(),
+                },
+            };
+            inner.wal.append(&record.encode()?)?;
+        }
+        // A later COMMIT syncs these records together with the other writes.
+        // On append failure the WAL is poisoned and commit cannot acknowledge.
+        drop(inner);
+        for (key, previous) in restored {
+            match previous {
+                Some(value) => {
+                    self.writes.insert(key.to_owned(), value.clone());
+                }
+                None => {
+                    self.writes.remove(key);
+                }
+            }
+        }
+        self.undo.truncate(undo_start);
+        self.savepoints.truncate(index + 1);
+        Ok(())
+    }
+
+    /// Remove a savepoint and its younger markers while retaining their writes.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), TxnError> {
+        let index = self.savepoint_index(name)?;
+        self.savepoints.truncate(index);
+        if self.savepoints.is_empty() {
+            self.undo.clear();
+        }
+        Ok(())
+    }
+
+    fn savepoint_index(&self, name: &str) -> Result<usize, TxnError> {
+        self.ensure_open()?;
+        self.savepoints
+            .iter()
+            .rposition(|point| point.name == name)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mvcc: unknown savepoint '{name}'"),
+                )
+                .into()
+            })
+    }
+
+    fn record_write(&mut self, key: String, value: Option<String>) {
+        if self.savepoints.is_empty() {
+            self.writes.insert(key, value);
+        } else {
+            let previous = self.writes.insert(key.clone(), value);
+            self.undo.push(UndoWrite { key, previous });
+        }
     }
 
     pub fn commit(mut self) -> Result<u64, TxnError> {
@@ -469,6 +601,10 @@ enum TxnRecord {
         txn: u64,
         key: String,
     },
+    Forget {
+        txn: u64,
+        key: String,
+    },
     Commit {
         txn: u64,
         commit_ts: u64,
@@ -495,6 +631,11 @@ impl TxnRecord {
             }
             Self::Delete { txn, key } => {
                 out.push(TAG_DELETE);
+                put_u64(&mut out, *txn);
+                put_string(&mut out, key)?;
+            }
+            Self::Forget { txn, key } => {
+                out.push(TAG_FORGET);
                 put_u64(&mut out, *txn);
                 put_string(&mut out, key)?;
             }
@@ -526,6 +667,10 @@ impl TxnRecord {
                 value: cursor.string()?,
             },
             TAG_DELETE => Self::Delete {
+                txn,
+                key: cursor.string()?,
+            },
+            TAG_FORGET => Self::Forget {
                 txn,
                 key: cursor.string()?,
             },
@@ -625,6 +770,29 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::MvccStore;
     use std::fs;
+
+    #[test]
+    fn failed_rollback_to_poisoned_journal_cannot_commit() {
+        let path = std::env::temp_dir().join(format!(
+            "nutdb-mvcc-savepoint-failed-append-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let store = MvccStore::open(&path).unwrap();
+        let mut txn = store.begin().unwrap();
+        txn.set("before", "uncommitted").unwrap();
+        txn.savepoint("scope").unwrap();
+        txn.set("after", "uncommitted").unwrap();
+        store.inner.lock().unwrap().wal.inject_append_failure(5);
+        assert!(txn.rollback_to("scope").is_err());
+        assert!(txn.commit().is_err());
+        drop(store);
+        let reopened = MvccStore::open(&path).unwrap();
+        assert_eq!(reopened.get_at("before", u64::MAX).unwrap(), None);
+        assert_eq!(reopened.get_at("after", u64::MAX).unwrap(), None);
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn uncertain_commit_blocks_all_clones_until_recovery() {

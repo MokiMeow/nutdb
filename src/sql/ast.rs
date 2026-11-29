@@ -137,6 +137,9 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    Release(String),
     Explain(Select),
 }
 
@@ -150,5 +153,8 @@ pub enum SqlResult {
     Begun,
     Committed,
     RolledBack,
+    Saved(String),
+    RolledBackTo(String),
+    Released(String),
     Explain(String),
 }
