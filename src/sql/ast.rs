@@ -7,7 +7,7 @@ pub enum DataType {
     Boolean,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Null,
     Integer(i64),
@@ -49,6 +49,11 @@ pub enum BinaryOp {
 pub enum Expr {
     Column(String),
     Literal(Value),
+    Not(Box<Expr>),
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
@@ -60,15 +65,75 @@ pub enum Expr {
 pub enum Projection {
     All,
     Columns(Vec<String>),
+    Aggregates(Vec<SelectItem>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aggregate {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectItem {
+    Column(String),
+    Aggregate {
+        kind: Aggregate,
+        column: Option<String>,
+        alias: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Select {
     pub table: String,
+    pub join: Option<Join>,
     pub projection: Projection,
     pub filter: Option<Expr>,
+    pub group_by: Vec<String>,
     pub order_by: Option<(String, bool)>,
     pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: String,
+    pub left_alias: Option<String>,
+    pub right_alias: Option<String>,
+    pub operands: (String, String),
+}
+
+impl Select {
+    pub fn is_grouped(&self) -> bool {
+        !self.group_by.is_empty() || matches!(self.projection, Projection::Aggregates(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictClause {
+    pub target: Option<String>,
+    pub action: ConflictAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictAction {
+    Nothing,
+    Update(Vec<(String, ConflictValue)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictValue {
+    Literal(Value),
+    Excluded(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +147,12 @@ pub enum Statement {
         columns: Vec<String>,
         values: Vec<Value>,
     },
+    Upsert {
+        table: String,
+        columns: Vec<String>,
+        values: Vec<Value>,
+        conflict: ConflictClause,
+    },
     Select(Select),
     Update {
         table: String,
@@ -92,10 +163,18 @@ pub enum Statement {
         table: String,
         filter: Option<Expr>,
     },
+    Returning {
+        mutation: Box<Statement>,
+        projection: Projection,
+    },
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    Release(String),
     Explain(Select),
+    ExplainMutation(Box<Statement>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,5 +187,8 @@ pub enum SqlResult {
     Begun,
     Committed,
     RolledBack,
+    Saved(String),
+    RolledBackTo(String),
+    Released(String),
     Explain(String),
 }

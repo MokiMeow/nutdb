@@ -1,7 +1,8 @@
 //! Snapshot-isolated transactions with durable commit records.
 //!
-//! Transaction ids identify attempts and are persisted at `begin`, so a crash
-//! cannot cause reuse. Commit timestamps define visibility and are assigned
+//! Write transaction ids identify attempts and are persisted at `begin`, so a
+//! crash cannot cause reuse. Read snapshots only register an in-memory id.
+//! Commit timestamps define visibility and are assigned
 //! only while holding the store lock. Keeping these two counters separate is
 //! essential: transaction 1 may commit after transaction 2, and snapshots must
 //! follow commit order rather than allocation order.
@@ -14,10 +15,14 @@
 //! Delete: [0x12][txn:u64][klen:u32][key]
 //! Commit: [0x13][txn:u64][commit_ts:u64]
 //! Abort:  [0x14][txn:u64]
+//! Forget: [0x15][txn:u64][klen:u32][key]
 //! ```
 //!
 //! Writes precede the commit record. Recovery buffers them and applies the
 //! batch only if it later sees an intact commit record.
+//! Savepoint rollback appends compensating Set/Delete records for previous
+//! private versions and Forget records for keys absent from the earlier
+//! overlay. Forget removes a pending write without producing a tombstone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -35,6 +40,7 @@ const TAG_SET: u8 = 0x11;
 const TAG_DELETE: u8 = 0x12;
 const TAG_COMMIT: u8 = 0x13;
 const TAG_ABORT: u8 = 0x14;
+const TAG_FORGET: u8 = 0x15;
 
 #[derive(Clone)]
 pub struct MvccStore {
@@ -54,7 +60,36 @@ pub struct Transaction {
     id: u64,
     snapshot: u64,
     writes: BTreeMap<String, Option<String>>,
+    savepoints: Vec<Savepoint>,
+    undo: Vec<UndoWrite>,
     finished: bool,
+}
+
+pub(crate) struct SnapshotLookup<'a> {
+    versions: &'a BTreeMap<String, Vec<Version>>,
+    writes: &'a BTreeMap<String, Option<String>>,
+    snapshot: u64,
+}
+
+impl SnapshotLookup<'_> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        match self.writes.get(key) {
+            Some(value) => value.as_deref(),
+            None => visible_value(self.versions, key, self.snapshot),
+        }
+    }
+}
+
+struct Savepoint {
+    name: String,
+    undo_start: usize,
+}
+
+struct UndoWrite {
+    key: String,
+    // None means the key was absent from the private overlay. Some(None)
+    // means the overlay contained a tombstone.
+    previous: Option<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -112,6 +147,16 @@ impl MvccStore {
                     ensure_begun(&begun, txn)?;
                     pending.entry(txn).or_default().insert(key, None);
                 }
+                TxnRecord::Forget { txn, key } => {
+                    ensure_begun(&begun, txn)?;
+                    if pending
+                        .get_mut(&txn)
+                        .and_then(|writes| writes.remove(&key))
+                        .is_none()
+                    {
+                        return Err(invalid("mvcc: forget requires a pending write"));
+                    }
+                }
                 TxnRecord::Commit {
                     txn,
                     commit_ts: timestamp,
@@ -149,6 +194,19 @@ impl MvccStore {
     }
 
     pub fn begin(&self) -> Result<Transaction, TxnError> {
+        self.begin_transaction(true)
+    }
+
+    /// Hold a snapshot for a read-only operation without touching the WAL.
+    pub(crate) fn with_snapshot<R>(
+        &self,
+        read: impl FnOnce(&Transaction) -> R,
+    ) -> Result<R, TxnError> {
+        let txn = self.begin_transaction(false)?;
+        Ok(read(&txn))
+    }
+
+    fn begin_transaction(&self, durable: bool) -> Result<Transaction, TxnError> {
         let mut inner = self.lock()?;
         let id = inner.next_txn;
         inner.next_txn = inner
@@ -156,10 +214,12 @@ impl MvccStore {
             .checked_add(1)
             .ok_or_else(|| invalid("mvcc: transaction id exhausted"))?;
         let snapshot = inner.commit_ts;
-        inner
-            .wal
-            .append(&TxnRecord::Begin { txn: id, snapshot }.encode()?)?;
-        inner.wal.sync()?;
+        if durable {
+            inner
+                .wal
+                .append(&TxnRecord::Begin { txn: id, snapshot }.encode()?)?;
+            inner.wal.sync()?;
+        }
         inner.active.insert(id, snapshot);
         drop(inner);
         Ok(Transaction {
@@ -167,13 +227,15 @@ impl MvccStore {
             id,
             snapshot,
             writes: BTreeMap::new(),
+            savepoints: Vec::new(),
+            undo: Vec::new(),
             finished: false,
         })
     }
 
     pub fn get_at(&self, key: &str, snapshot: u64) -> io::Result<Option<String>> {
         let inner = self.lock().map_err(txn_to_io)?;
-        Ok(visible_value(&inner.versions, key, snapshot))
+        Ok(visible_value(&inner.versions, key, snapshot).map(str::to_owned))
     }
 
     pub fn current_timestamp(&self) -> io::Result<u64> {
@@ -243,37 +305,73 @@ impl Transaction {
     }
 
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, TxnError> {
+        let mut rows = Vec::new();
+        self.visit_prefix(prefix, |key, value| {
+            rows.push((key.to_owned(), value.to_owned()));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Visit visible rows in key order. The visitor runs under the store lock
+    /// and must not call back into the store.
+    pub(crate) fn visit_prefix(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+    ) -> Result<(), TxnError> {
+        self.visit_prefix_with_lookup(prefix, |key, value, _| visit(key, value))
+    }
+
+    /// Visit rows with a lookup into the same locked snapshot and overlay.
+    pub(crate) fn visit_prefix_with_lookup(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, &str, &SnapshotLookup<'_>) -> io::Result<()>,
+    ) -> Result<(), TxnError> {
         self.ensure_open()?;
         let inner = self.store.lock()?;
-        let mut rows = BTreeMap::new();
-        // Seek to the first possible match instead of scanning unrelated tables.
-        // Prefix matches are contiguous in BTreeMap's lexicographic ordering.
-        for (key, _) in inner
+        let lookup = SnapshotLookup {
+            versions: &inner.versions,
+            writes: &self.writes,
+            snapshot: self.snapshot,
+        };
+        let bounds = (Included(prefix), Unbounded);
+        let committed = inner
             .versions
-            .range::<str, _>((Included(prefix), Unbounded))
-        {
-            if !key.starts_with(prefix) {
-                break;
-            }
-            if let Some(value) = visible_value(&inner.versions, key, self.snapshot) {
-                rows.insert(key.clone(), value);
-            }
-        }
-        drop(inner);
-        for (key, value) in self.writes.range(prefix.to_owned()..) {
-            if !key.starts_with(prefix) {
-                break;
-            }
-            match value {
-                Some(value) => {
-                    rows.insert(key.clone(), value.clone());
-                }
-                None => {
-                    rows.remove(key);
+            .range::<str, _>(bounds)
+            .take_while(|(key, _)| key.starts_with(prefix));
+        let mut writes = self
+            .writes
+            .range::<str, _>(bounds)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .peekable();
+
+        // A private write, including a tombstone, replaces the snapshot value.
+        for (key, chain) in committed {
+            while let Some((write_key, value)) = writes.next_if(|(write_key, _)| *write_key < key) {
+                if let Some(value) = value {
+                    visit(write_key, value, &lookup)?;
                 }
             }
+            let value = match writes.next_if(|(write_key, _)| *write_key == key) {
+                Some((_, value)) => value.as_ref(),
+                None => chain
+                    .iter()
+                    .rev()
+                    .find(|version| version.visible_at(self.snapshot))
+                    .map(|version| &version.value),
+            };
+            if let Some(value) = value {
+                visit(key, value, &lookup)?;
+            }
         }
-        Ok(rows.into_iter().collect())
+        for (key, value) in writes {
+            if let Some(value) = value {
+                visit(key, value, &lookup)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set(
@@ -293,7 +391,8 @@ impl Transaction {
             }
             .encode()?,
         )?;
-        self.writes.insert(key, Some(value));
+        drop(inner);
+        self.record_write(key, Some(value));
         Ok(())
     }
 
@@ -308,8 +407,108 @@ impl Transaction {
             }
             .encode()?,
         )?;
-        self.writes.insert(key, None);
+        drop(inner);
+        self.record_write(key, None);
         Ok(())
+    }
+
+    /// Mark the current private write overlay for a partial rollback.
+    pub fn savepoint(&mut self, name: impl Into<String>) -> Result<(), TxnError> {
+        self.ensure_open()?;
+        let name = name.into();
+        if name.is_empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "mvcc: empty savepoint name").into(),
+            );
+        }
+        self.savepoints.push(Savepoint {
+            name,
+            undo_start: self.undo.len(),
+        });
+        Ok(())
+    }
+
+    /// Restore a savepoint and discard its younger markers. Keep the target.
+    pub fn rollback_to(&mut self, name: &str) -> Result<(), TxnError> {
+        let index = self.savepoint_index(name)?;
+        let undo_start = self.savepoints[index].undo_start;
+        let mut restored = BTreeMap::new();
+        for entry in &self.undo[undo_start..] {
+            // The first write after the marker captured the value to restore.
+            restored
+                .entry(entry.key.as_str())
+                .or_insert(&entry.previous);
+        }
+        restored.retain(|key, previous| self.writes.get(*key) != previous.as_ref());
+
+        let mut inner = self.store.lock()?;
+        for (&key, &previous) in &restored {
+            let record = match previous {
+                Some(Some(value)) => TxnRecord::Set {
+                    txn: self.id,
+                    key: key.to_owned(),
+                    value: value.clone(),
+                },
+                Some(None) => TxnRecord::Delete {
+                    txn: self.id,
+                    key: key.to_owned(),
+                },
+                None => TxnRecord::Forget {
+                    txn: self.id,
+                    key: key.to_owned(),
+                },
+            };
+            inner.wal.append(&record.encode()?)?;
+        }
+        // A later COMMIT syncs these records together with the other writes.
+        // On append failure the WAL is poisoned and commit cannot acknowledge.
+        drop(inner);
+        for (key, previous) in restored {
+            match previous {
+                Some(value) => {
+                    self.writes.insert(key.to_owned(), value.clone());
+                }
+                None => {
+                    self.writes.remove(key);
+                }
+            }
+        }
+        self.undo.truncate(undo_start);
+        self.savepoints.truncate(index + 1);
+        Ok(())
+    }
+
+    /// Remove a savepoint and its younger markers while retaining their writes.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), TxnError> {
+        let index = self.savepoint_index(name)?;
+        self.savepoints.truncate(index);
+        if self.savepoints.is_empty() {
+            self.undo.clear();
+        }
+        Ok(())
+    }
+
+    fn savepoint_index(&self, name: &str) -> Result<usize, TxnError> {
+        self.ensure_open()?;
+        self.savepoints
+            .iter()
+            .rposition(|point| point.name == name)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mvcc: unknown savepoint '{name}'"),
+                )
+                .into()
+            })
+    }
+
+    fn record_write(&mut self, key: String, value: Option<String>) {
+        if self.savepoints.is_empty() {
+            self.writes.insert(key, value);
+        } else {
+            let previous = self.writes.insert(key.clone(), value);
+            self.undo.push(UndoWrite { key, previous });
+        }
     }
 
     pub fn commit(mut self) -> Result<u64, TxnError> {
@@ -381,17 +580,17 @@ impl Drop for Transaction {
     }
 }
 
-fn visible_value(
-    versions: &BTreeMap<String, Vec<Version>>,
+fn visible_value<'a>(
+    versions: &'a BTreeMap<String, Vec<Version>>,
     key: &str,
     snapshot: u64,
-) -> Option<String> {
+) -> Option<&'a str> {
     versions
         .get(key)?
         .iter()
         .rev()
         .find(|version| version.visible_at(snapshot))
-        .map(|version| version.value.clone())
+        .map(|version| version.value.as_str())
 }
 
 fn latest_change(versions: &BTreeMap<String, Vec<Version>>, key: &str) -> u64 {
@@ -447,6 +646,10 @@ enum TxnRecord {
         txn: u64,
         key: String,
     },
+    Forget {
+        txn: u64,
+        key: String,
+    },
     Commit {
         txn: u64,
         commit_ts: u64,
@@ -473,6 +676,11 @@ impl TxnRecord {
             }
             Self::Delete { txn, key } => {
                 out.push(TAG_DELETE);
+                put_u64(&mut out, *txn);
+                put_string(&mut out, key)?;
+            }
+            Self::Forget { txn, key } => {
+                out.push(TAG_FORGET);
                 put_u64(&mut out, *txn);
                 put_string(&mut out, key)?;
             }
@@ -504,6 +712,10 @@ impl TxnRecord {
                 value: cursor.string()?,
             },
             TAG_DELETE => Self::Delete {
+                txn,
+                key: cursor.string()?,
+            },
+            TAG_FORGET => Self::Forget {
                 txn,
                 key: cursor.string()?,
             },
@@ -605,6 +817,64 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn read_snapshot_pins_old_versions_without_journaling() {
+        let path =
+            std::env::temp_dir().join(format!("nutdb-mvcc-read-snapshot-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let store = MvccStore::open(&path).unwrap();
+        let mut writer = store.begin().unwrap();
+        writer.set("key", "old").unwrap();
+        writer.commit().unwrap();
+        let original = fs::read(&path).unwrap();
+        store
+            .with_snapshot(|reader| {
+                assert_eq!(fs::read(&path).unwrap(), original);
+                let mut writer = store.begin().unwrap();
+                writer.set("key", "new").unwrap();
+                writer.commit().unwrap();
+                assert_eq!(store.gc().unwrap().versions_reclaimed, 0);
+                assert_eq!(reader.get("key").unwrap().as_deref(), Some("old"));
+            })
+            .unwrap();
+        assert_eq!(store.gc().unwrap().versions_reclaimed, 1);
+        assert_eq!(
+            store.get_at("key", u64::MAX).unwrap().as_deref(),
+            Some("new")
+        );
+        drop(store);
+        let reopened = MvccStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.get_at("key", u64::MAX).unwrap().as_deref(),
+            Some("new")
+        );
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_to_poisoned_journal_cannot_commit() {
+        let path = std::env::temp_dir().join(format!(
+            "nutdb-mvcc-savepoint-failed-append-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let store = MvccStore::open(&path).unwrap();
+        let mut txn = store.begin().unwrap();
+        txn.set("before", "uncommitted").unwrap();
+        txn.savepoint("scope").unwrap();
+        txn.set("after", "uncommitted").unwrap();
+        store.inner.lock().unwrap().wal.inject_append_failure(5);
+        assert!(txn.rollback_to("scope").is_err());
+        assert!(txn.commit().is_err());
+        drop(store);
+        let reopened = MvccStore::open(&path).unwrap();
+        assert_eq!(reopened.get_at("before", u64::MAX).unwrap(), None);
+        assert_eq!(reopened.get_at("after", u64::MAX).unwrap(), None);
+        drop(reopened);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn uncertain_commit_blocks_all_clones_until_recovery() {
         let path =
             std::env::temp_dir().join(format!("nutdb-mvcc-failed-sync-{}", std::process::id()));
@@ -617,6 +887,7 @@ mod tests {
         assert!(writer.commit().is_err());
         let bytes = fs::read(&path).unwrap();
         assert!(clone.begin().is_err());
+        assert!(clone.with_snapshot(|_| ()).is_err());
         assert!(clone.get_at("uncertain", u64::MAX).is_err());
         assert!(clone.gc().is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);

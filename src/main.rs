@@ -7,7 +7,7 @@
 //!   cargo run -- sql "..."     execute SQL against data/nutdb.sql.wal
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -34,8 +34,9 @@ fn main() -> ExitCode {
         },
         "list" => list(),
         "sql" => match args.get(1) {
+            Some(source) if source == "--repl" => sql_repl(),
             Some(source) => sql(source),
-            None => usage("sql <statement(s)>"),
+            None => usage("sql <statement(s)> | sql --repl"),
         },
         "serve" => serve(&args[1..]),
         "client" => cluster_client(&args[1..]),
@@ -139,7 +140,37 @@ fn list() -> io::Result<()> {
 
 fn sql(source: &str) -> io::Result<()> {
     let mut engine = SqlEngine::open("data/nutdb.sql.wal")?;
-    for result in engine.execute(source)? {
+    print_sql_results(engine.execute(source)?);
+    Ok(())
+}
+
+fn sql_repl() -> io::Result<()> {
+    let mut engine = SqlEngine::open("data/nutdb.sql.wal")?;
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    loop {
+        if interactive {
+            print!("nutdb> ");
+            io::stdout().flush()?;
+        }
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        match engine.execute(&line) {
+            Ok(results) => print_sql_results(results),
+            Err(error) => eprintln!("nutdb: {error}"),
+        }
+    }
+}
+
+fn print_sql_results(results: Vec<SqlResult>) {
+    for result in results {
         match result {
             SqlResult::Affected(count) => println!("{count} row(s) affected"),
             SqlResult::Rows { columns, rows } => {
@@ -157,10 +188,12 @@ fn sql(source: &str) -> io::Result<()> {
             SqlResult::Begun => println!("BEGIN"),
             SqlResult::Committed => println!("COMMIT"),
             SqlResult::RolledBack => println!("ROLLBACK"),
+            SqlResult::Saved(name) => println!("SAVEPOINT {name}"),
+            SqlResult::RolledBackTo(name) => println!("ROLLBACK TO {name}"),
+            SqlResult::Released(name) => println!("RELEASE {name}"),
             SqlResult::Explain(plan) => println!("{plan}"),
         }
     }
-    Ok(())
 }
 
 fn serve(args: &[String]) -> io::Result<()> {

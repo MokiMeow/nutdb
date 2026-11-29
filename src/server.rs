@@ -114,6 +114,9 @@ impl Server {
         while running.load(Ordering::SeqCst) {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
+                    // WinSock can inherit the listener's nonblocking mode.
+                    // A framed request may arrive in more than one read.
+                    stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
                     let response =

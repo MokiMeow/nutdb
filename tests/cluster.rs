@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use nutdb::linearizability::{is_linearizable, HistoryEntry, Operation, Outcome};
+use nutdb::raft::transport::read_frame;
 use nutdb::server::{request_peer, Server};
 use nutdb::{ClusterClient, Store};
 
@@ -145,6 +146,18 @@ impl TestCluster {
     fn wal_path(&self, node: u64) -> PathBuf {
         self._dir.0.join(format!("node-{node}/cluster.wal"))
     }
+}
+
+#[test]
+fn loopback_request_can_arrive_in_two_writes() {
+    let cluster = TestCluster::start_sized("split-frame", 1);
+    let mut client = TcpStream::connect(cluster.addresses[&1]).unwrap();
+    client.set_nodelay(true).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    client.write_all(&4u32.to_be_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(80));
+    client.write_all(b"PING").unwrap();
+    assert_eq!(read_frame(&mut client).unwrap().as_slice(), b"PONG 1");
 }
 
 #[test]

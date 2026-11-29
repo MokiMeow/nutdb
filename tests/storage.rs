@@ -32,6 +32,31 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn persisted_unicode_records_match_the_documented_disk_format() {
+    // UTF-8 byte counts, little-endian fields and IEEE CRC-32 checked with Python struct and zlib.
+    const SET: &[u8] = &[
+        0x11, 0, 0, 0, 0x68, 0xfe, 0xc2, 0xb2, 0x01, 2, 0, 0, 0, 0xcf, 0x80,
+        6, 0, 0, 0, 0xe6, 0x9d, 0xb1, 0xe4, 0xba, 0xac,
+    ];
+    const DELETE: &[u8] = &[7, 0, 0, 0, 0xfd, 0x27, 0xe1, 0xe6, 0x02, 2, 0, 0, 0, 0xcf, 0x80];
+    let dir = TempDir::new("unicode-record-vector");
+    let path = dir.wal();
+    fs::write(&path, SET).unwrap();
+    {
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.get("π"), Some("東京"));
+        store.delete("π").unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), [SET, DELETE].concat());
+    {
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.get("π"), None);
+        store.set("π", "東京").unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), [SET, DELETE, SET].concat());
+}
+
+#[test]
 fn one_hundred_thousand_keys_split_and_survive_reopen() {
     let dir = TempDir::new("100k");
     let path = dir.wal();

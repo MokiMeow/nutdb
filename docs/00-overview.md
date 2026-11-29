@@ -25,8 +25,8 @@ then a storage engine, then transactions, then SQL, then replication.
 
 ## What it is *not*
 
-- Not a Postgres replacement: no wire protocol, joins, or secondary indexes in
-  v1 (all stretch goals).
+- Local SQL supports two-table joins. PostgreSQL wire compatibility and
+  secondary indexes remain outside the current scope.
 - Not serializable in v1: milestone 2 provides **snapshot isolation**, which
   does not prevent write skew. Said plainly, on purpose.
 - Not tuned for throughput; correctness first, measured performance second.

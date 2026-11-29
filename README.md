@@ -128,6 +128,45 @@ bash scripts/cluster-demo.sh      # three processes, pause + leader failover
 
 Needs only a Rust toolchain: there are no dependencies at all.
 
+### SQL recovery after an error
+
+Run this example in a fresh working directory so it uses a separate WAL.
+The duplicate insert fails. The savepoint keeps the earlier upsert available
+for commit.
+
+```bash
+cargo build --release
+nutdb="$PWD/target/release/nutdb"
+demo=$(mktemp -d)
+(
+  cd "$demo"
+  "$nutdb" sql --repl <<'SQL'
+CREATE TABLE customers (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount INT);
+INSERT INTO customers (id, name) VALUES (1, 'Ada');
+INSERT INTO customers (id, name) VALUES (2, 'Grace');
+INSERT INTO orders (id, customer_id, amount) VALUES (10, 1, 10);
+BEGIN;
+INSERT INTO orders (id, amount) VALUES (10, 25) ON CONFLICT (id) DO UPDATE SET amount = excluded.amount;
+SAVEPOINT retry;
+INSERT INTO orders (id, customer_id, amount) VALUES (10, 1, 99);
+ROLLBACK TO retry;
+COMMIT;
+SQL
+  "$nutdb" sql "SELECT customers.name, COUNT(orders.id) AS purchases, SUM(orders.amount) AS total FROM customers LEFT JOIN orders ON customers.id = orders.customer_id GROUP BY customers.name ORDER BY customers.name;"
+)
+```
+
+The second process reopens the WAL and prints these rows.
+
+```text
+CUSTOMERS.NAME | PURCHASES | TOTAL
+Ada | 1 | 25
+Grace | 0 | NULL
+```
+
+[SQL syntax, plans, and transaction behavior](docs/08-sql.md)
+
 ## Requirements
 
 NutDB requires a stable Rust toolchain with Cargo. The process-level cluster
@@ -188,12 +227,17 @@ majority-before-acknowledge for the TCP key/value cluster. Tests manufacture
 corruption, crashes, partitions, pauses, timeouts, restarts, and stale reads.
 
 It does **not** provide serializable isolation (write skew is possible),
-Byzantine-fault tolerance, distributed SQL transactions, joins, secondary
+Byzantine-fault tolerance, distributed SQL transactions, secondary
 indexes, Raft snapshot transfer, or a PostgreSQL wire protocol. TCP reads and
 writes are key/value operations; SQL is currently local. The TCP service does
 not yet drive the Raft state machine. Durability also assumes the operating
 system and storage device honor `sync_file`; consumer hardware can lie about
 flush completion, and NutDB cannot detect that.
+
+Local SQL supports two-table inner and left joins, grouped aggregates,
+and bounded ordered LIMIT. [SQL examples and plans](docs/08-sql.md).
+Use `cargo run --release -- sql --repl` for a local session with transaction
+recovery across input lines. [Savepoints and session behavior](docs/08-sql.md#local-sql-session).
 
 Failed disk writes are indeterminate and require close/recovery before further
 mutations. Failed statements inside explicit SQL transactions require

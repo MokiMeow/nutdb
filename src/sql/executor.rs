@@ -1,12 +1,14 @@
 //! SQL execution over [`crate::txn::MvccStore`].
 //!
-//! Scans and filters use a pull iterator (`next() -> Result<Option<Row>>`).
-//! Sorting is the one intentionally materializing operator.
+//! Scans and joins deliver each matching row directly to the selection operator.
+//! Full sorts materialize their input. A sort with LIMIT keeps a bounded heap
+//! fed directly by the MVCC scan.
 //! Parsing or data-statement errors make an explicit transaction rollback-only.
 //! This prevents a partially applied statement from becoming durable through a
 //! later `COMMIT`.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -16,9 +18,14 @@ use crate::catalog::{
 };
 use crate::txn::{MvccStore, Transaction, TxnError};
 
-use super::ast::{BinaryOp, Expr, Projection, Select, SqlResult, Statement, Value};
+use super::aggregate::GroupedQuery;
+use super::ast::{
+    BinaryOp, ConflictAction, ConflictClause, ConflictValue, Expr, Projection, Select, SqlResult,
+    Statement, Value,
+};
+use super::join::JoinPlan;
 use super::parser::parse;
-use super::plan::{plan_select, Access, Plan};
+use super::plan::{plan_access, plan_select, Access, Plan};
 
 type Row = Vec<Value>;
 
@@ -42,7 +49,7 @@ impl SqlEngine {
 
     /// Parse the entire batch, then execute statements until the first error.
     /// A parse or data-statement error in an explicit transaction requires a
-    /// separate `ROLLBACK` before any other statement (including `COMMIT`).
+    /// separate `ROLLBACK` or `ROLLBACK TO` before other statements.
     pub fn execute(&mut self, source: &str) -> io::Result<Vec<SqlResult>> {
         let result = self.execute_batch(source);
         if result.is_err() {
@@ -66,7 +73,7 @@ impl SqlEngine {
 
     fn execute_statement(&mut self, statement: Statement) -> io::Result<SqlResult> {
         if self.active.as_ref().is_some_and(|active| active.failed)
-            && !matches!(statement, Statement::Rollback)
+            && !matches!(statement, Statement::Rollback | Statement::RollbackTo(_))
         {
             return Err(input("sql: transaction is aborted; ROLLBACK required"));
         }
@@ -97,8 +104,39 @@ impl SqlEngine {
                 active.txn.abort().map_err(txn_error)?;
                 Ok(SqlResult::RolledBack)
             }
+            Statement::Savepoint(name) => {
+                self.explicit_transaction()?
+                    .txn
+                    .savepoint(&name)
+                    .map_err(txn_error)?;
+                Ok(SqlResult::Saved(name))
+            }
+            Statement::RollbackTo(name) => {
+                let active = self.explicit_transaction()?;
+                active.txn.rollback_to(&name).map_err(txn_error)?;
+                active.failed = false;
+                Ok(SqlResult::RolledBackTo(name))
+            }
+            Statement::Release(name) => {
+                self.explicit_transaction()?
+                    .txn
+                    .release_savepoint(&name)
+                    .map_err(txn_error)?;
+                Ok(SqlResult::Released(name))
+            }
+            Statement::Select(select) => self.with_snapshot(|txn| select_rows(txn, &select)),
+            Statement::Explain(select) => self.with_snapshot(|txn| explain_select(txn, &select)),
+            Statement::ExplainMutation(mutation) => {
+                self.with_snapshot(|txn| explain_mutation(txn, *mutation))
+            }
             other => self.with_transaction(|txn| execute_data(txn, other)),
         }
+    }
+
+    fn explicit_transaction(&mut self) -> io::Result<&mut ExplicitTransaction> {
+        self.active
+            .as_mut()
+            .ok_or_else(|| input("sql: no active transaction"))
     }
 
     fn with_transaction<T>(
@@ -120,9 +158,18 @@ impl SqlEngine {
             }
         }
     }
+
+    fn with_snapshot<T>(&self, read: impl FnOnce(&Transaction) -> io::Result<T>) -> io::Result<T> {
+        if let Some(active) = &self.active {
+            return read(&active.txn);
+        }
+        self.store.with_snapshot(read).map_err(txn_error)?
+    }
 }
 
 fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlResult> {
+    let (statement, returning) = split_returning(statement);
+    let returning = returning.as_ref();
     match statement {
         Statement::CreateTable { table, columns } => {
             let schema = Schema {
@@ -144,22 +191,121 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
             table,
             columns,
             values,
-        } => insert(txn, &table, columns, values),
-        Statement::Select(select) => select_rows(txn, &select),
+        } => insert(txn, &table, columns, values, None, returning),
+        Statement::Upsert {
+            table,
+            columns,
+            values,
+            conflict,
+        } => insert(txn, &table, columns, values, Some(conflict), returning),
         Statement::Update {
             table,
             assignments,
             filter,
-        } => update(txn, &table, assignments, filter),
-        Statement::Delete { table, filter } => delete(txn, &table, filter),
-        Statement::Explain(select) => {
-            let schema = load_schema(txn, &select.table)?;
-            Ok(SqlResult::Explain(
-                plan_select(&select, &schema).to_string(),
-            ))
+        } => update(txn, &table, assignments, filter, returning),
+        Statement::Delete { table, filter } => delete(txn, &table, filter, returning),
+        Statement::Returning { .. } => Err(input("sql: nested RETURNING clause")),
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::RollbackTo(_)
+        | Statement::Release(_)
+        | Statement::Select(_)
+        | Statement::Explain(_)
+        | Statement::ExplainMutation(_) => Err(input("sql: internal transaction dispatch error")),
+    }
+}
+
+fn explain_select(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
+    if let Some(join) = &select.join {
+        let plan = JoinPlan::bind(txn, select, join)?;
+        if plan.select.is_grouped() {
+            GroupedQuery::bind(&plan.select, &plan.scope)?;
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback => {
-            Err(input("sql: internal transaction dispatch error"))
+        return Ok(SqlResult::Explain(plan.to_string()));
+    }
+    let schema = load_schema(txn, &select.table)?;
+    validate_filter(select.filter.as_ref(), &schema)?;
+    if select.is_grouped() {
+        GroupedQuery::bind(select, &schema)?;
+    }
+    Ok(SqlResult::Explain(plan_select(select, &schema).to_string()))
+}
+
+fn split_returning(statement: Statement) -> (Statement, Option<Projection>) {
+    match statement {
+        Statement::Returning {
+            mutation,
+            projection,
+        } => (*mutation, Some(projection)),
+        statement => (statement, None),
+    }
+}
+
+fn explain_mutation(txn: &Transaction, mutation: Statement) -> io::Result<SqlResult> {
+    let (mutation, returning) = split_returning(mutation);
+    let (schema, filter, operation) = match mutation {
+        Statement::Update {
+            table,
+            assignments,
+            filter,
+        } => {
+            let schema = load_schema(txn, &table)?;
+            bind_assignments(assignments, &schema)?;
+            (schema, filter, "Update")
+        }
+        Statement::Delete { table, filter } => (load_schema(txn, &table)?, filter, "Delete"),
+        _ => return Err(input("sql: EXPLAIN mutation requires UPDATE or DELETE")),
+    };
+    if let Some(projected) = &returning {
+        projection(&schema, projected)?;
+    }
+    let access = mutation_access(filter.as_ref(), &schema)?;
+    let scan = access.describe(&schema.name);
+    let filter_stage = if filter.is_some() { " -> Filter" } else { "" };
+    let returning_stage = if returning.is_some() {
+        " -> Returning"
+    } else {
+        ""
+    };
+    Ok(SqlResult::Explain(format!(
+        "{scan}{filter_stage} -> {operation}{returning_stage}"
+    )))
+}
+
+struct MutationOutput {
+    projection: Option<(Vec<String>, Vec<usize>)>,
+    rows: Vec<Row>,
+    affected: usize,
+}
+
+impl MutationOutput {
+    fn bind(schema: &Schema, returning: Option<&Projection>) -> io::Result<Self> {
+        Ok(Self {
+            projection: returning
+                .map(|columns| projection(schema, columns))
+                .transpose()?,
+            rows: Vec::new(),
+            affected: 0,
+        })
+    }
+
+    fn record(&mut self, row: &[Value]) {
+        self.affected += 1;
+        if let Some((_, indexes)) = &self.projection {
+            self.rows
+                .push(indexes.iter().map(|index| row[*index].clone()).collect());
+        }
+    }
+
+    fn finish(self) -> SqlResult {
+        match self.projection {
+            Some((columns, _)) => SqlResult::Rows {
+                columns,
+                rows: self.rows,
+            },
+            None => SqlResult::Affected(self.affected),
         }
     }
 }
@@ -169,8 +315,11 @@ fn insert(
     table: &str,
     columns: Vec<String>,
     values: Vec<Value>,
+    conflict: Option<ConflictClause>,
+    returning: Option<&Projection>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
+    let mut output = MutationOutput::bind(&schema, returning)?;
     if columns.len() != values.len() {
         return Err(input("sql: INSERT column/value count mismatch"));
     }
@@ -188,49 +337,143 @@ fn insert(
         assigned[index] = true;
     }
     let key = row_key(&schema, &row)?;
-    if txn.get(&key).map_err(txn_error)?.is_some() {
-        return Err(input("sql: duplicate primary key"));
+    let conflict = bind_conflict(conflict, &schema, &row)?;
+    match txn.get(&key).map_err(txn_error)? {
+        None => {
+            txn.set(key, encode_row(&row)).map_err(txn_error)?;
+            output.record(&row);
+        }
+        Some(encoded) => match conflict {
+            BoundConflict::Error => return Err(input("sql: duplicate primary key")),
+            BoundConflict::Ignore => {}
+            BoundConflict::Update(assignments) => {
+                let mut existing = decode_row(&encoded, &schema)?;
+                for (index, value) in assignments {
+                    existing[index] = value;
+                }
+                let new_key = row_key(&schema, &existing)?;
+                if new_key != key && txn.get(&new_key).map_err(txn_error)?.is_some() {
+                    return Err(input("sql: duplicate primary key"));
+                }
+                write_updated_row(txn, key, new_key, &existing)?;
+                output.record(&existing);
+            }
+        },
     }
-    txn.set(key, encode_row(&row)).map_err(txn_error)?;
-    Ok(SqlResult::Affected(1))
+    Ok(output.finish())
+}
+
+enum BoundConflict {
+    Error,
+    Ignore,
+    Update(Vec<(usize, Value)>),
+}
+
+fn bind_conflict(
+    conflict: Option<ConflictClause>,
+    schema: &Schema,
+    proposed: &[Value],
+) -> io::Result<BoundConflict> {
+    let Some(conflict) = conflict else {
+        return Ok(BoundConflict::Error);
+    };
+    if let Some(target) = conflict.target {
+        if require_column(schema, &target)? != schema.primary_index() {
+            return Err(input("sql: ON CONFLICT target must be the primary key"));
+        }
+    }
+    let ConflictAction::Update(assignments) = conflict.action else {
+        return Ok(BoundConflict::Ignore);
+    };
+    let mut assigned = HashSet::new();
+    let assignments = assignments
+        .into_iter()
+        .map(|(column, expression)| {
+            let index = require_column(schema, &column)?;
+            let data_type = &schema.columns[index].data_type;
+            if !assigned.insert(index) {
+                return Err(input("sql: duplicate ON CONFLICT assignment"));
+            }
+            let value = match expression {
+                ConflictValue::Literal(value) => value,
+                ConflictValue::Excluded(column) => {
+                    let source = require_column(schema, &column)?;
+                    if &schema.columns[source].data_type != data_type {
+                        return Err(input("sql: EXCLUDED column has the wrong type"));
+                    }
+                    proposed[source].clone()
+                }
+            };
+            check_type(&value, data_type)?;
+            Ok((index, value))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(BoundConflict::Update(assignments))
 }
 
 fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
+    if let Some(join) = &select.join {
+        let plan = JoinPlan::bind(txn, select, join)?;
+        return execute_selection(&plan.select, &plan.scope, |visit| plan.visit(txn, visit));
+    }
     let schema = load_schema(txn, &select.table)?;
+    validate_filter(select.filter.as_ref(), &schema)?;
     let plan = plan_select(select, &schema);
-    let rows = access_rows(txn, &schema, &plan)?;
-    let mut source: Box<dyn RowSource> = Box::new(VecSource {
-        rows: rows.into_iter(),
-    });
-    if let Some(filter) = &select.filter {
-        source = Box::new(FilterSource {
-            input: source,
-            filter: filter.clone(),
-            schema: schema.clone(),
-        });
+    execute_selection(select, &schema, |visit| {
+        visit_matching_rows(txn, &schema, &plan, visit)
+    })
+}
+
+fn execute_selection(
+    select: &Select,
+    schema: &Schema,
+    visit: impl FnOnce(&mut dyn FnMut(Row) -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<SqlResult> {
+    if select.is_grouped() {
+        let mut grouped = GroupedQuery::bind(select, schema)?;
+        visit(&mut |row| grouped.push(&row))?;
+        return grouped.finish();
     }
-    let mut materialized = Vec::new();
-    while let Some(row) = source.next()? {
-        materialized.push(row);
+    let order = select
+        .order_by
+        .as_ref()
+        .map(|(column, ascending)| {
+            schema
+                .column_index(column)
+                .map(|index| (index, *ascending))
+                .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))
+        })
+        .transpose()?;
+    if let (Some((index, ascending)), Some(limit)) = (order, select.limit) {
+        let materialized = top_rows(index, ascending, limit, visit)?;
+        return project_rows(schema, &select.projection, materialized);
     }
-    if let Some((column, ascending)) = &select.order_by {
-        let index = schema
-            .column_index(column)
-            .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))?;
-        materialized.sort_by(|left, right| {
+    let mut rows = Vec::new();
+    visit(&mut |row| {
+        if select.limit.is_none_or(|limit| rows.len() < limit) {
+            rows.push(row);
+        }
+        Ok(())
+    })?;
+    if let Some((index, ascending)) = order {
+        rows.sort_by(|left, right| {
             let order = compare_for_sort(&left[index], &right[index]);
-            if *ascending {
+            if ascending {
                 order
             } else {
                 order.reverse()
             }
         });
     }
-    if let Some(limit) = select.limit {
-        materialized.truncate(limit);
-    }
+    project_rows(schema, &select.projection, rows)
+}
 
-    let (columns, indexes) = projection(&schema, &select.projection)?;
+fn project_rows(
+    schema: &Schema,
+    columns: &Projection,
+    materialized: Vec<Row>,
+) -> io::Result<SqlResult> {
+    let (columns, indexes) = projection(schema, columns)?;
     let rows = materialized
         .into_iter()
         .map(|row| indexes.iter().map(|index| row[*index].clone()).collect())
@@ -238,110 +481,191 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     Ok(SqlResult::Rows { columns, rows })
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Ascending(Value),
+    Descending(Reverse<Value>),
+}
+
+fn top_rows(
+    index: usize,
+    ascending: bool,
+    limit: usize,
+    visit: impl FnOnce(&mut dyn FnMut(Row) -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<Vec<Row>> {
+    let mut heap = BinaryHeap::new();
+    let mut ordinal = 0;
+    visit(&mut |row| {
+        if limit == 0 {
+            return Ok(());
+        }
+        let key = row[index].clone();
+        let key = if ascending {
+            SortKey::Ascending(key)
+        } else {
+            SortKey::Descending(Reverse(key))
+        };
+        // The scan ordinal preserves the full sort's stable ordering of ties.
+        let candidate = (key, ordinal, row);
+        ordinal += 1;
+        if heap.len() < limit {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if candidate < *worst {
+                *worst = candidate;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, row)| row)
+        .collect())
+}
+
+fn visit_matching_rows(
+    txn: &Transaction,
+    schema: &Schema,
+    plan: &Plan,
+    mut visit: impl FnMut(Row) -> io::Result<()>,
+) -> io::Result<()> {
+    visit_accessed_rows(txn, schema, &plan.access, |_, encoded| {
+        let row = decode_row(encoded, schema)?;
+        if matches_filter(plan.select.filter.as_ref(), &row, schema)? {
+            visit(row)?;
+        }
+        Ok(())
+    })
+}
+
+fn bind_assignments(
+    assignments: Vec<(String, Value)>,
+    schema: &Schema,
+) -> io::Result<Vec<(usize, Value)>> {
+    assignments
+        .into_iter()
+        .map(|(column, value)| {
+            let index = require_column(schema, &column)?;
+            check_type(&value, &schema.columns[index].data_type)?;
+            Ok((index, value))
+        })
+        .collect()
+}
+
+fn mutation_access(filter: Option<&Expr>, schema: &Schema) -> io::Result<Access> {
+    validate_filter(filter, schema)?;
+    let access = plan_access(filter, schema);
+    if let Access::PrimaryKey(value) = &access {
+        // The scan retains the original comparison diagnostic on visible rows.
+        if check_type(value, &schema.columns[schema.primary_index()].data_type).is_err() {
+            return Ok(Access::FullScan);
+        }
+    }
+    Ok(access)
+}
+
 fn update(
     txn: &mut Transaction,
     table: &str,
     assignments: Vec<(String, Value)>,
     filter: Option<Expr>,
+    returning: Option<&Projection>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    let rows = all_rows(txn, &schema)?;
-    let mut affected = 0;
-    for (old_key, mut row) in rows {
+    let mut output = MutationOutput::bind(&schema, returning)?;
+    let assignments = bind_assignments(assignments, &schema)?;
+    let access = mutation_access(filter.as_ref(), &schema)?;
+    let mut changes = Vec::new();
+    let mut new_keys = HashSet::new();
+    visit_accessed_rows(txn, &schema, &access, |old_key, encoded| {
+        let mut row = decode_row(encoded, &schema)?;
         if !matches_filter(filter.as_ref(), &row, &schema)? {
-            continue;
+            return Ok(());
         }
-        for (column, value) in &assignments {
-            let index = schema
-                .column_index(column)
-                .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))?;
-            check_type(value, &schema.columns[index].data_type)?;
-            row[index] = value.clone();
+        for (index, value) in &assignments {
+            row[*index] = value.clone();
         }
         let new_key = row_key(&schema, &row)?;
-        if new_key != old_key {
-            if txn.get(&new_key).map_err(txn_error)?.is_some() {
-                return Err(input("sql: duplicate primary key"));
-            }
-            txn.delete(old_key).map_err(txn_error)?;
+        if new_key != old_key && !new_keys.insert(new_key.clone()) {
+            return Err(input("sql: duplicate primary key"));
         }
-        txn.set(new_key, encode_row(&row)).map_err(txn_error)?;
-        affected += 1;
+        changes.push((old_key.to_owned(), new_key, row));
+        Ok(())
+    })?;
+    for key in &new_keys {
+        if txn.get(key).map_err(txn_error)?.is_some() {
+            return Err(input("sql: duplicate primary key"));
+        }
     }
-    Ok(SqlResult::Affected(affected))
+    // Semantic failures have been checked before appending any row record.
+    for (old_key, new_key, row) in changes {
+        write_updated_row(txn, old_key, new_key, &row)?;
+        output.record(&row);
+    }
+    Ok(output.finish())
 }
 
-fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {
+fn write_updated_row(
+    txn: &mut Transaction,
+    old_key: String,
+    new_key: String,
+    row: &[Value],
+) -> io::Result<()> {
+    if new_key != old_key {
+        txn.delete(old_key).map_err(txn_error)?;
+    }
+    txn.set(new_key, encode_row(row)).map_err(txn_error)
+}
+
+fn delete(
+    txn: &mut Transaction,
+    table: &str,
+    filter: Option<Expr>,
+    returning: Option<&Projection>,
+) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    let rows = all_rows(txn, &schema)?;
-    let mut affected = 0;
-    for (key, row) in rows {
+    let mut output = MutationOutput::bind(&schema, returning)?;
+    let access = mutation_access(filter.as_ref(), &schema)?;
+    let mut keys = Vec::new();
+    visit_accessed_rows(txn, &schema, &access, |key, encoded| {
+        let row = decode_row(encoded, &schema)?;
         if matches_filter(filter.as_ref(), &row, &schema)? {
-            txn.delete(key).map_err(txn_error)?;
-            affected += 1;
+            keys.push(key.to_owned());
+            output.record(&row);
         }
+        Ok(())
+    })?;
+    for key in keys {
+        txn.delete(key).map_err(txn_error)?;
     }
-    Ok(SqlResult::Affected(affected))
+    Ok(output.finish())
 }
 
-fn access_rows(txn: &Transaction, schema: &Schema, plan: &Plan) -> io::Result<Vec<Row>> {
-    match &plan.access {
-        Access::FullScan => Ok(all_rows(txn, schema)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect()),
-        Access::PrimaryKey(value) if *value == Value::Null => Ok(Vec::new()),
+fn visit_accessed_rows(
+    txn: &Transaction,
+    schema: &Schema,
+    access: &Access,
+    mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    match access {
+        Access::FullScan => txn
+            .visit_prefix(&row_prefix(&schema.name), visit)
+            .map_err(txn_error),
+        Access::PrimaryKey(value) if *value == Value::Null => Ok(()),
         Access::PrimaryKey(value) => {
             let key = row_key_for_primary(schema, value)?;
-            match txn.get(&key).map_err(txn_error)? {
-                Some(encoded) => Ok(vec![decode_row(&encoded, schema)?]),
-                None => Ok(Vec::new()),
+            if let Some(encoded) = txn.get(&key).map_err(txn_error)? {
+                visit(&key, &encoded)?;
             }
+            Ok(())
         }
-    }
-}
-
-fn all_rows(txn: &Transaction, schema: &Schema) -> io::Result<Vec<(String, Row)>> {
-    txn.scan_prefix(&row_prefix(&schema.name))
-        .map_err(txn_error)?
-        .into_iter()
-        .map(|(key, encoded)| Ok((key, decode_row(&encoded, schema)?)))
-        .collect()
-}
-
-trait RowSource {
-    fn next(&mut self) -> io::Result<Option<Row>>;
-}
-
-struct VecSource {
-    rows: std::vec::IntoIter<Row>,
-}
-
-impl RowSource for VecSource {
-    fn next(&mut self) -> io::Result<Option<Row>> {
-        Ok(self.rows.next())
-    }
-}
-
-struct FilterSource {
-    input: Box<dyn RowSource>,
-    filter: Expr,
-    schema: Schema,
-}
-
-impl RowSource for FilterSource {
-    fn next(&mut self) -> io::Result<Option<Row>> {
-        while let Some(row) = self.input.next()? {
-            if matches_filter(Some(&self.filter), &row, &self.schema)? {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
     }
 }
 
 fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<String>, Vec<usize>)> {
     match projection {
+        Projection::Aggregates(_) => Err(input("sql: aggregate projection requires grouping")),
         Projection::All => Ok((
             schema
                 .columns
@@ -364,22 +688,48 @@ fn projection(schema: &Schema, projection: &Projection) -> io::Result<(Vec<Strin
     }
 }
 
-fn matches_filter(filter: Option<&Expr>, row: &[Value], schema: &Schema) -> io::Result<bool> {
+pub(super) fn matches_filter(
+    filter: Option<&Expr>,
+    row: &[Value],
+    schema: &Schema,
+) -> io::Result<bool> {
     let Some(filter) = filter else {
         return Ok(true);
     };
     Ok(eval(filter, row, schema)? == Value::Boolean(true))
 }
 
+fn require_column(schema: &Schema, column: &str) -> io::Result<usize> {
+    schema
+        .column_index(column)
+        .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))
+}
+
+fn validate_filter(filter: Option<&Expr>, schema: &Schema) -> io::Result<()> {
+    match filter {
+        Some(Expr::Column(column)) => require_column(schema, column).map(|_| ()),
+        Some(Expr::Not(expr) | Expr::IsNull { expr, .. }) => validate_filter(Some(expr), schema),
+        Some(Expr::Binary { left, right, .. }) => {
+            validate_filter(Some(left), schema)?;
+            validate_filter(Some(right), schema)
+        }
+        Some(Expr::Literal(_)) | None => Ok(()),
+    }
+}
+
 fn eval(expr: &Expr, row: &[Value], schema: &Schema) -> io::Result<Value> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
-        Expr::Column(column) => {
-            let index = schema
-                .column_index(column)
-                .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))?;
-            Ok(row[index].clone())
+        Expr::Not(expr) => match eval(expr, row, schema)? {
+            Value::Boolean(value) => Ok(Value::Boolean(!value)),
+            Value::Null => Ok(Value::Null),
+            _ => Err(input("sql: NOT expects a boolean value")),
+        },
+        Expr::IsNull { expr, negated } => {
+            let is_null = eval(expr, row, schema)? == Value::Null;
+            Ok(Value::Boolean(is_null != *negated))
         }
+        Expr::Column(column) => Ok(row[require_column(schema, column)?].clone()),
         Expr::Binary { op, left, right } => {
             let left = eval(left, row, schema)?;
             let right = eval(right, row, schema)?;
@@ -447,13 +797,13 @@ fn compare_for_sort(left: &Value, right: &Value) -> Ordering {
     }
 }
 
-fn txn_error(error: TxnError) -> io::Error {
+pub(super) fn txn_error(error: TxnError) -> io::Error {
     match error {
         TxnError::Io(error) => error,
         other => input(&other.to_string()),
     }
 }
 
-fn input(message: &str) -> io::Error {
+pub(super) fn input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }

@@ -35,6 +35,31 @@ The CRC covers the payload. It is the difference between *"the file ended"* and
 *"the file lied"*: without it, a half-written record whose length field happens
 to look plausible would be replayed as real data.
 
+For a concrete compatibility check, a SET of key `π` to value `東京`
+has a 17-byte payload. The key takes two UTF-8 bytes and the value takes six.
+The IEEE CRC-32 is `b2c2fe68`, stored on disk as `68 fe c2 b2`.
+The storage test opens those independently encoded bytes, deletes the key,
+reopens the file and writes the value again. It checks the complete file
+against fixed records after each write.
+
+```sh
+cargo test --test storage persisted_unicode_records_match_the_documented_disk_format
+```
+
+### SQL compatibility across releases and architectures
+
+The SQL test suite includes a 1,130-byte synthetic ledger. The first 572 bytes
+were written by the Windows x86-64 CLI at revision `36a564c`. A newer Windows
+CLI and Linux AArch64 CLI independently reopened that prefix and applied the
+same update, upsert, deletion and Unicode insertion. All six SQL results matched
+SQLite. Both writers produced the same file, which the older Windows CLI could
+also read. The test checks the old rows, reproduces the complete file and
+checks that reading the final rows leaves it intact.
+
+```sh
+cargo test --locked --offline --test sql legacy_sql_wal_accepts_portable_writes_and_reopens
+```
+
 ## Torn writes
 
 A crash mid-append leaves a partial record. Replay handles three cases, all

@@ -3,7 +3,8 @@
 use std::io;
 
 use super::ast::{
-    BinaryOp, ColumnDef, DataType, Expr, Projection, Select, Statement, Value,
+    Aggregate, BinaryOp, ColumnDef, ConflictAction, ConflictClause, ConflictValue, DataType, Expr,
+    Join, JoinKind, Projection, Select, SelectItem, Statement, Value,
 };
 use super::lexer::{error, lex, Token, TokenKind};
 
@@ -41,17 +42,11 @@ impl Parser {
         }
         if self.consume_word("INSERT") {
             self.expect_word("INTO")?;
-            return self.insert();
+            let statement = self.insert()?;
+            return self.returning(statement);
         }
-        if self.consume_word("SELECT") {
-            return Ok(Statement::Select(self.select_after_keyword()?));
-        }
-        if self.consume_word("UPDATE") {
-            return self.update();
-        }
-        if self.consume_word("DELETE") {
-            self.expect_word("FROM")?;
-            return self.delete();
+        if let Some(statement) = self.query_statement()? {
+            return Ok(statement);
         }
         if self.consume_word("BEGIN") {
             return Ok(Statement::Begin);
@@ -60,13 +55,64 @@ impl Parser {
             return Ok(Statement::Commit);
         }
         if self.consume_word("ROLLBACK") {
+            if self.consume_word("TO") {
+                self.consume_word("SAVEPOINT");
+                return Ok(Statement::RollbackTo(self.identifier()?));
+            }
             return Ok(Statement::Rollback);
         }
+        if self.consume_word("SAVEPOINT") {
+            return Ok(Statement::Savepoint(self.identifier()?));
+        }
+        if self.consume_word("RELEASE") {
+            self.consume_word("SAVEPOINT");
+            return Ok(Statement::Release(self.identifier()?));
+        }
         if self.consume_word("EXPLAIN") {
-            self.expect_word("SELECT")?;
-            return Ok(Statement::Explain(self.select_after_keyword()?));
+            let statement = self
+                .query_statement()?
+                .ok_or_else(|| self.expected("SELECT, UPDATE, or DELETE"))?;
+            return Ok(match statement {
+                Statement::Select(select) => Statement::Explain(select),
+                mutation => Statement::ExplainMutation(Box::new(mutation)),
+            });
         }
         Err(self.expected("CREATE, INSERT, SELECT, UPDATE, DELETE, or transaction command"))
+    }
+
+    fn query_statement(&mut self) -> io::Result<Option<Statement>> {
+        if self.consume_word("SELECT") {
+            return self.select_after_keyword().map(Statement::Select).map(Some);
+        }
+        if self.consume_word("UPDATE") {
+            let statement = self.update()?;
+            return self.returning(statement).map(Some);
+        }
+        if self.consume_word("DELETE") {
+            self.expect_word("FROM")?;
+            let statement = self.delete()?;
+            return self.returning(statement).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn returning(&mut self, mutation: Statement) -> io::Result<Statement> {
+        if !self.consume_word("RETURNING") {
+            return Ok(mutation);
+        }
+        let projection = if self.consume_simple(&TokenKind::Star) {
+            Projection::All
+        } else {
+            let mut columns = vec![self.identifier()?];
+            while self.consume_simple(&TokenKind::Comma) {
+                columns.push(self.identifier()?);
+            }
+            Projection::Columns(columns)
+        };
+        Ok(Statement::Returning {
+            mutation: Box::new(mutation),
+            projection,
+        })
     }
 
     fn create_table(&mut self) -> io::Result<Statement> {
@@ -115,6 +161,14 @@ impl Parser {
             }
         }
         self.expect_simple(TokenKind::RightParen, "')'")?;
+        if self.consume_word("ON") {
+            return Ok(Statement::Upsert {
+                table,
+                columns,
+                values,
+                conflict: self.conflict_clause()?,
+            });
+        }
         Ok(Statement::Insert {
             table,
             columns,
@@ -122,22 +176,65 @@ impl Parser {
         })
     }
 
+    fn conflict_clause(&mut self) -> io::Result<ConflictClause> {
+        self.expect_word("CONFLICT")?;
+        let target = if self.consume_simple(&TokenKind::LeftParen) {
+            let column = self.identifier()?;
+            self.expect_simple(TokenKind::RightParen, "')'")?;
+            Some(column)
+        } else {
+            None
+        };
+        self.expect_word("DO")?;
+        let action = if self.consume_word("NOTHING") {
+            ConflictAction::Nothing
+        } else {
+            self.expect_word("UPDATE")?;
+            if target.is_none() {
+                return Err(self.expected("primary-key target for DO UPDATE"));
+            }
+            self.expect_word("SET")?;
+            ConflictAction::Update(self.assignments(Self::conflict_value)?)
+        };
+        Ok(ConflictClause { target, action })
+    }
+
+    fn conflict_value(&mut self) -> io::Result<ConflictValue> {
+        if self.consume_word("EXCLUDED") {
+            self.expect_simple(TokenKind::Dot, "'.' after EXCLUDED")?;
+            return self.identifier().map(ConflictValue::Excluded);
+        }
+        self.literal().map(ConflictValue::Literal)
+    }
+
     fn select_after_keyword(&mut self) -> io::Result<Select> {
         let projection = if self.consume_simple(&TokenKind::Star) {
             Projection::All
         } else {
-            Projection::Columns(self.identifier_list_until_word("FROM")?)
+            self.select_items()?
         };
         self.expect_word("FROM")?;
         let table = self.identifier()?;
+        let left_alias = self.table_alias()?;
+        let join = self.join_after_table(left_alias)?;
         let filter = if self.consume_word("WHERE") {
             Some(self.expr()?)
         } else {
             None
         };
+        let mut group_by = Vec::new();
+        if self.consume_word("GROUP") {
+            self.expect_word("BY")?;
+            loop {
+                group_by.push(self.column_ref()?);
+                if !self.consume_simple(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         let order_by = if self.consume_word("ORDER") {
             self.expect_word("BY")?;
-            let column = self.identifier()?;
+            let column = self.column_ref()?;
             let ascending = if self.consume_word("DESC") {
                 false
             } else {
@@ -159,25 +256,52 @@ impl Parser {
         };
         Ok(Select {
             table,
+            join,
             projection,
             filter,
+            group_by,
             order_by,
             limit,
         })
     }
 
+    fn table_alias(&mut self) -> io::Result<Option<String>> {
+        if self.consume_word("AS") {
+            Ok(Some(self.identifier()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn join_after_table(&mut self, left_alias: Option<String>) -> io::Result<Option<Join>> {
+        let kind = if self.consume_word("LEFT") {
+            self.consume_word("OUTER");
+            self.expect_word("JOIN")?;
+            JoinKind::Left
+        } else if self.consume_word("INNER") {
+            self.expect_word("JOIN")?;
+            JoinKind::Inner
+        } else if self.consume_word("JOIN") {
+            JoinKind::Inner
+        } else {
+            if left_alias.is_some() {
+                return Err(self.expected("JOIN after table alias"));
+            }
+            return Ok(None);
+        };
+        let table = self.identifier()?;
+        let right_alias = self.table_alias()?;
+        self.expect_word("ON")?;
+        let first = self.column_ref()?;
+        self.expect_simple(TokenKind::Eq, "'=' in JOIN condition")?;
+        let second = self.column_ref()?;
+        Ok(Some(Join { kind, table, left_alias, right_alias, operands: (first, second) }))
+    }
+
     fn update(&mut self) -> io::Result<Statement> {
         let table = self.identifier()?;
         self.expect_word("SET")?;
-        let mut assignments = Vec::new();
-        loop {
-            let column = self.identifier()?;
-            self.expect_simple(TokenKind::Eq, "'='")?;
-            assignments.push((column, self.literal()?));
-            if !self.consume_simple(&TokenKind::Comma) {
-                break;
-            }
-        }
+        let assignments = self.assignments(Self::literal)?;
         let filter = if self.consume_word("WHERE") {
             Some(self.expr()?)
         } else {
@@ -188,6 +312,21 @@ impl Parser {
             assignments,
             filter,
         })
+    }
+
+    fn assignments<T>(
+        &mut self,
+        value: fn(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Vec<(String, T)>> {
+        let mut assignments = Vec::new();
+        loop {
+            let column = self.identifier()?;
+            self.expect_simple(TokenKind::Eq, "'='")?;
+            assignments.push((column, value(self)?));
+            if !self.consume_simple(&TokenKind::Comma) {
+                return Ok(assignments);
+            }
+        }
     }
 
     fn delete(&mut self) -> io::Result<Statement> {
@@ -217,15 +356,32 @@ impl Parser {
     }
 
     fn and(&mut self) -> io::Result<Expr> {
-        let mut expr = self.comparison()?;
+        let mut expr = self.negation()?;
         while self.consume_word("AND") {
             expr = Expr::Binary {
                 op: BinaryOp::And,
                 left: Box::new(expr),
-                right: Box::new(self.comparison()?),
+                right: Box::new(self.negation()?),
             };
         }
         Ok(expr)
+    }
+
+    fn negation(&mut self) -> io::Result<Expr> {
+        // The lexer also permits a legacy column named NOT. Operators or
+        // clause boundaries following it leave it in column position.
+        let has_operand = match self.tokens.get(self.offset + 1).map(|token| &token.kind) {
+            Some(TokenKind::Word(word)) => !matches!(
+                word.as_str(),
+                "AND" | "OR" | "IS" | "ORDER" | "GROUP" | "LIMIT"
+            ),
+            Some(TokenKind::LeftParen | TokenKind::Integer(_) | TokenKind::String(_)) => true,
+            _ => false,
+        };
+        if has_operand && self.consume_word("NOT") {
+            return Ok(Expr::Not(Box::new(self.negation()?)));
+        }
+        self.comparison()
     }
 
     fn comparison(&mut self) -> io::Result<Expr> {
@@ -239,16 +395,25 @@ impl Parser {
             TokenKind::Ge => Some(BinaryOp::Ge),
             _ => None,
         };
-        if let Some(op) = op {
+        let expr = if let Some(op) = op {
             self.offset += 1;
-            Ok(Expr::Binary {
+            Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(self.primary()?),
-            })
+            }
         } else {
-            Ok(left)
+            left
+        };
+        if self.consume_word("IS") {
+            let negated = self.consume_word("NOT");
+            self.expect_word("NULL")?;
+            return Ok(Expr::IsNull {
+                expr: Box::new(expr),
+                negated,
+            });
         }
+        Ok(expr)
     }
 
     fn primary(&mut self) -> io::Result<Expr> {
@@ -258,15 +423,11 @@ impl Parser {
             return Ok(expr);
         }
         match self.peek().kind.clone() {
-            TokenKind::Integer(_) | TokenKind::String(_) => {
+            TokenKind::Integer(_) | TokenKind::String(_) => Ok(Expr::Literal(self.literal()?)),
+            TokenKind::Word(ref word) if matches!(word.as_str(), "NULL" | "TRUE" | "FALSE") => {
                 Ok(Expr::Literal(self.literal()?))
             }
-            TokenKind::Word(ref word)
-                if matches!(word.as_str(), "NULL" | "TRUE" | "FALSE") =>
-            {
-                Ok(Expr::Literal(self.literal()?))
-            }
-            TokenKind::Word(_) => Ok(Expr::Column(self.identifier()?)),
+            TokenKind::Word(_) => Ok(Expr::Column(self.column_ref()?)),
             _ => Err(self.expected("column, literal, or parenthesized expression")),
         }
     }
@@ -295,20 +456,69 @@ impl Parser {
         Ok(names)
     }
 
-    fn identifier_list_until_word(&mut self, word: &str) -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
+    fn select_items(&mut self) -> io::Result<Projection> {
+        let mut items = Vec::new();
         loop {
-            names.push(self.identifier()?);
-            if self.check_word(word) {
+            let pos = self.peek().pos;
+            let name = self.column_ref()?;
+            let item = if self.consume_simple(&TokenKind::LeftParen) {
+                let kind = match name.as_str() {
+                    "COUNT" => Aggregate::Count,
+                    "SUM" => Aggregate::Sum,
+                    "MIN" => Aggregate::Min,
+                    "MAX" => Aggregate::Max,
+                    _ => return Err(error(pos, "unknown aggregate function")),
+                };
+                let column = if kind == Aggregate::Count && self.consume_simple(&TokenKind::Star) {
+                    None
+                } else {
+                    Some(self.column_ref()?)
+                };
+                self.expect_simple(TokenKind::RightParen, "')'")?;
+                let alias = if self.consume_word("AS") {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                SelectItem::Aggregate {
+                    kind,
+                    column,
+                    alias,
+                }
+            } else {
+                SelectItem::Column(name)
+            };
+            items.push(item);
+            if self.check_word("FROM") {
                 break;
             }
             self.expect_simple(TokenKind::Comma, "','")?;
         }
-        Ok(names)
+        if items
+            .iter()
+            .all(|item| matches!(item, SelectItem::Column(_)))
+        {
+            let names = items.into_iter().filter_map(|item| match item {
+                SelectItem::Column(name) => Some(name),
+                _ => None,
+            });
+            Ok(Projection::Columns(names.collect()))
+        } else {
+            Ok(Projection::Aggregates(items))
+        }
     }
 
     fn identifier(&mut self) -> io::Result<String> {
         self.word()
+    }
+
+    fn column_ref(&mut self) -> io::Result<String> {
+        let name = self.identifier()?;
+        if self.consume_simple(&TokenKind::Dot) {
+            Ok(format!("{name}.{}", self.identifier()?))
+        } else {
+            Ok(name)
+        }
     }
 
     fn word(&mut self) -> io::Result<String> {

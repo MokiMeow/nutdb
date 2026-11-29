@@ -7,7 +7,8 @@ source → positioned tokens → AST → rule planner → pull executor → MVCC
 ```
 
 The lexer uppercases identifiers and keywords while preserving text literals.
-The recursive-descent parser gives `AND` tighter binding than `OR`. Every
+The recursive-descent parser applies comparison and NULL predicates before
+`NOT`, then `AND`, then `OR`. Every
 frontend error carries a byte offset.
 
 Catalog entries and rows are ordinary MVCC keys. Schemas record column names,
@@ -16,12 +17,140 @@ primary value also forms the row key.
 
 The planner recognizes primary-key equality with a literal and emits
 `IndexLookup`; other predicates use `Scan`. Filter precedes projection.
-Scan/filter operators expose `next() -> Result<Option<Row>>`; sorting
-materializes by necessity.
+The scan feeds matching rows directly to the selection operator. A full sort
+materializes its input. For `ORDER BY ... LIMIT`, `EXPLAIN` reports `TopN`.
+The executor feeds rows directly from the MVCC snapshot into a max-heap that
+keeps at most the requested number of rows. Ties retain scan order, and NULLs
+sort first in ascending order and last in descending order. The scan still
+visits every candidate so a filter error cannot disappear behind a limit.
+This follows the bounded-heap approach in
+[PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
+
+The same primary-key lookup applies to `UPDATE` and `DELETE`, including
+reversed equality such as `42 = id`. The lookup sees pending writes and
+deletes in the transaction. Use `EXPLAIN` to inspect a mutation plan
+without changing rows.
+
+```sql
+EXPLAIN UPDATE orders SET amount = 20 WHERE id = 42;
+```
+
+```text
+IndexLookup(table=ORDERS, primary_key=42) -> Filter -> Update
+```
+
+[PostgreSQL mutation plans](https://www.postgresql.org/docs/current/using-explain.html)
 
 Comparisons involving `NULL` return unknown. SQL `AND`/`OR` truth tables are
-implemented, and `WHERE` retains only true. `IS NULL`, joins, aggregates, and
-secondary indexes remain future work.
+implemented, and `WHERE` retains only true. `NOT NULL` evaluates to unknown.
+`IS NULL` and `IS NOT NULL` return a Boolean for any scalar value. Use a
+NULL predicate on the right primary key of a left join to select unmatched
+rows. [PostgreSQL scalar NULL predicates](https://www.postgresql.org/docs/current/functions-comparison.html).
+
+## Join two tables
+
+```sql
+SELECT owners.name, COUNT(orders.id) AS purchases, SUM(orders.amount) AS total
+FROM owners LEFT JOIN orders ON owners.id = orders.owner
+GROUP BY owners.name ORDER BY purchases DESC;
+```
+
+`JOIN` and `INNER JOIN` return one row for each equal-key pair.
+`LEFT JOIN` also returns each unmatched left row with NULLs in the right
+columns. NULLs never match. The join condition contains a single equality
+between columns of matching types, one from each input. Qualify ambiguous
+columns with their table names or use `AS` aliases, including for self-joins.
+Joined output uses qualified column names. `WHERE` filters the joined row
+after matching, and grouping, ordering and LIMIT operate on the result.
+
+`EXPLAIN` shows `IndexJoin` when the right join column is its table's primary
+key. The executor streams the left input and looks up each non-NULL join key
+in the same transaction snapshot and private writes. This uses one lookup per
+uncached key and avoids allocating a hash table for the right input. A
+statement can reuse hits and misses for up to 64 keys, with a 64 KiB budget
+for retained value arrays and text. After either limit, new keys use the
+ordinary lookup path. [PostgreSQL nested-loop memoization](https://www.postgresql.org/docs/current/runtime-config-query.html#GUC-ENABLE-MEMOIZE)
+Other equality joins use `HashJoin`, which builds a hash table over the right
+input and preserves duplicate right matches. An ordered LIMIT retains only the
+best result rows. One join per query is supported.
+[PostgreSQL join semantics](https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-JOIN)
+and [hash join plans](https://www.postgresql.org/docs/current/using-explain.html)
+describe the SQL and physical operators.
+
+### Inspect a primary-key join
+
+After the [SQL recovery walkthrough](../README.md#sql-recovery-after-an-error),
+run this in the same shell. This time the right input is `customers`, and the
+join looks up its primary key.
+
+```bash
+(cd "$demo" && "$nutdb" sql 'EXPLAIN SELECT orders.id, customers.name
+  FROM orders LEFT JOIN customers ON orders.customer_id = customers.id;')
+```
+
+```text
+IndexJoin(kind=LEFT, left=ORDERS, right=CUSTOMERS, on=ORDERS.CUSTOMER_ID=CUSTOMERS.ID) -> Project
+```
+
+## Grouped queries
+
+```sql
+SELECT region, COUNT(*), COUNT(amount), SUM(amount) AS total,
+       MIN(amount), MAX(amount)
+FROM orders WHERE id > 0
+GROUP BY region ORDER BY total DESC LIMIT 3;
+```
+
+`EXPLAIN` shows an `Aggregate` stage after filtering. The executor reads
+visible values directly from the transaction snapshot and retains one
+accumulator per group. NULL grouping keys belong to the same group.
+Every projected ordinary column must appear in `GROUP BY`. Aggregate
+results can be named with `AS` for `ORDER BY`.
+
+`COUNT(*)` counts rows, and `COUNT(column)` counts non-NULL values.
+`SUM` accepts integer columns and reports an error if the result exceeds
+the signed 64-bit range. `SUM`, `MIN`, and `MAX` ignore NULL values and
+return NULL when none remain. Without `GROUP BY`, an aggregate query
+returns one row even for empty input. A grouped empty input returns no rows.
+These semantics follow [PostgreSQL aggregate functions](https://www.postgresql.org/docs/current/functions-aggregate.html)
+and the [GROUP BY pipeline](https://www.postgresql.org/docs/current/queries-table-expressions.html).
+
+## Insert or update by primary key
+
+```sql
+INSERT INTO orders (id, amount) VALUES (42, 20)
+ON CONFLICT (id) DO UPDATE SET amount = excluded.amount;
+
+INSERT INTO orders (id, amount) VALUES (42, 20)
+ON CONFLICT DO NOTHING;
+```
+
+An insert without a conflict affects one row. On a matching primary key,
+`DO NOTHING` affects zero rows, and `DO UPDATE` changes the named columns of
+the existing row. `excluded.column` reads from the proposed insert,
+including NULL for an omitted column. Assignments accept a literal or an
+`excluded.column` reference. A named conflict target must be the primary
+key. `DO UPDATE` requires that target.
+
+Upserts read the transaction's snapshot and its pending writes. The
+ordinary commit conflict checks continue to apply. A rejected upsert
+follows the transaction and savepoint rules below.
+[SQLite UPSERT syntax and behavior](https://www.sqlite.org/lang_upsert.html)
+
+## Return changed rows
+
+```sql
+UPDATE orders SET amount = 25 WHERE id = 42 RETURNING id, amount;
+DELETE FROM orders WHERE id = 42 RETURNING *;
+```
+
+Use `RETURNING *` or a list of target columns on INSERT, UPDATE, and DELETE.
+Inserts, upserts, and updates return the resulting row. Deletes return the
+row that was removed. A no-op upsert or an empty match returns the selected
+columns with zero rows. The engine validates the projection before writing
+and buffers the result until the statement completes. Inside an explicit
+transaction the returned rows reflect pending changes.
+[SQLite RETURNING semantics](https://www.sqlite.org/lang_returning.html)
 
 ## Transactions and errors
 
@@ -34,16 +163,15 @@ Lexer/parser errors and failed data statements inside an explicit transaction
 put it into an **aborted, rollback-only state**. This includes read errors,
 duplicate primary keys, and wrong types. The same rule applies to a repeated
 `BEGIN`. The original error is returned to the caller. Subsequent statements,
-including reads, `BEGIN`, and `COMMIT`, fail with
+including reads, `BEGIN`, `RELEASE`, and `COMMIT`, fail with
 `sql: transaction is aborted; ROLLBACK required`.
 
-Use `ROLLBACK` to close that transaction. It discards **all**
-changes since `BEGIN`, including earlier successful statements, newly created
-tables, and any rows already modified by the failing statement. For example,
-an `UPDATE` that changes the first row but encounters a duplicate primary key
-on the second cannot later be committed. Dropping the engine without rollback
-also leaves those writes uncommitted; reopening ignores them during WAL replay.
-No on-disk record format change is needed.
+Use `ROLLBACK` to close that transaction, or `ROLLBACK TO` to recover an
+existing savepoint. A full `ROLLBACK` discards **all** changes since `BEGIN`,
+including earlier successful statements and newly created tables. `UPDATE` and
+`DELETE` check column names, assignments, predicates, and primary-key conflicts
+before appending row changes. If storage fails during append, reopening
+ignores uncommitted writes during WAL replay.
 
 For a table `t` with at least two rows, execute each line in a separate call:
 
@@ -56,14 +184,49 @@ ROLLBACK;
 BEGIN;
 ```
 
-The `UPDATE` fails because multiple rows cannot acquire the same primary key.
-The `COMMIT` is rejected. `ROLLBACK` discards the `INSERT` and every partial
-`UPDATE` write; the next `BEGIN` starts a new transaction.
+The `UPDATE` fails before appending any row records because multiple rows
+cannot acquire the same primary key. The `COMMIT` is rejected. `ROLLBACK`
+discards the earlier `INSERT`, and the next `BEGIN` starts a new transaction.
+[SQLite statement conflict handling](https://www.sqlite.org/lang_conflict.html)
 
-Savepoints are not implemented. `COMMIT` and `ROLLBACK` with no active transaction
+`COMMIT` and `ROLLBACK` with no active transaction
 return an error but do not prevent the next `BEGIN`. Storage errors from closing
 a transaction are propagated to the caller; the transaction handle is consumed
 even on failure, so a failed `COMMIT` cannot be retried on that handle.
+
+### Savepoints
+
+```sql
+BEGIN;
+UPDATE t SET value = 'keep' WHERE id = 1;
+SAVEPOINT provisional;
+UPDATE t SET value = 'discard' WHERE id = 2;
+ROLLBACK TO provisional;
+RELEASE SAVEPOINT provisional;
+COMMIT;
+```
+
+`SAVEPOINT` names the current private writes, including schema changes.
+`ROLLBACK TO` restores that view and clears the transaction's failed state.
+The target marker remains available for another rollback. `RELEASE` drops
+the named marker while keeping its writes. Both commands remove younger
+markers. Repeated names select the most recent marker.
+
+The statements require an explicit transaction. A failed SQL batch
+stops at its first error. Send recovery as a new call on the same
+`SqlEngine` when recovering from a failed batch. The final `COMMIT`
+persists only the restored write set.
+[PostgreSQL rollback to savepoint](https://www.postgresql.org/docs/current/sql-rollback-to.html).
+
+### Local SQL session
+
+Run `cargo run --release -- sql --repl` for a session backed by
+`data/nutdb.sql.wal`. Enter one statement or batch per line. The same
+transaction stays open across lines. A failing batch prints its original
+error and returns control to the session, so the next line can recover with
+`ROLLBACK TO` or `ROLLBACK`. Closing the session drops any uncommitted work.
+The same interface accepts piped input without prompts.
+[psql interactive error handling](https://www.postgresql.org/docs/current/app-psql.html).
 
 ### Multiple statements in one call
 
@@ -75,7 +238,7 @@ was already open, it becomes aborted even if the malformed batch started with
 After successful parsing, execution stops at the first error. Later statements
 are not attempted, even a trailing `ROLLBACK`. Thus
 `BEGIN; <failing statement>; ROLLBACK;` leaves an aborted transaction that needs
-a new call containing `ROLLBACK`. Likewise, `COMMIT; ROLLBACK;` cannot recover an
+a new call containing `ROLLBACK` or a valid `ROLLBACK TO`. Likewise, `COMMIT; ROLLBACK;` cannot recover an
 already aborted transaction because the rejected `COMMIT` stops the batch.
 A valid batch beginning with `ROLLBACK` can then start and complete a new
 transaction.
@@ -87,10 +250,13 @@ transaction. A successful explicit `COMMIT` earlier in a batch is also unaffecte
 by a later execution error. Use `BEGIN` and `COMMIT` around all statements that
 must succeed or fail together.
 
+Standalone `SELECT` and `EXPLAIN` take a read snapshot without appending WAL
+records. An explicit transaction uses its existing snapshot and sees its own
+pending writes. [SQLite WAL read snapshots](https://www.sqlite.org/wal.html)
+
 The rollback-only rule follows the transaction-error model described in
 [PostgreSQL's transaction tutorial](https://www.postgresql.org/docs/current/tutorial-transactions.html).
 Whole-batch parsing and stopping at the first execution error are also described
 in its [query-message documentation](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT).
-This is not full PostgreSQL compatibility: nutdb requires an explicit `ROLLBACK`
-after failure, rejects nested `BEGIN`, and preserves per-statement autocommit
-rather than PostgreSQL's implicit transaction for a multi-statement query.
+nutdb requires explicit rollback after failure and preserves per-statement
+autocommit for multi-statement inputs. Use savepoints for nested scopes.

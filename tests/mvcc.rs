@@ -28,6 +28,101 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn released_and_repeated_savepoint_names_preserve_the_correct_private_overlay() {
+    let dir = TempDir::new("nested-savepoints");
+    let store = MvccStore::open(dir.wal()).unwrap();
+    let mut seed = store.begin().unwrap();
+    seed.set("removed", "base").unwrap();
+    seed.commit().unwrap();
+    let mut txn = store.begin().unwrap();
+    txn.set("kept", "outer").unwrap();
+    txn.delete("removed").unwrap();
+    txn.savepoint("scope").unwrap();
+    txn.set("kept", "middle").unwrap();
+    txn.savepoint("scope").unwrap();
+    txn.set("kept", "inner").unwrap();
+    txn.set("removed", "revived").unwrap();
+    txn.rollback_to("scope").unwrap();
+    assert_eq!(txn.get("kept").unwrap().as_deref(), Some("middle"));
+    assert_eq!(txn.get("removed").unwrap(), None);
+    txn.release_savepoint("scope").unwrap();
+    txn.set("dropped", "discard").unwrap();
+    txn.rollback_to("scope").unwrap();
+    assert_eq!(txn.get("kept").unwrap().as_deref(), Some("outer"));
+    assert_eq!(txn.get("dropped").unwrap(), None);
+    txn.release_savepoint("scope").unwrap();
+    assert!(txn.rollback_to("scope").is_err());
+    txn.commit().unwrap();
+    drop(store);
+    let reopened = MvccStore::open(dir.wal()).unwrap();
+    let reader = reopened.begin().unwrap();
+    assert_eq!(reader.get("kept").unwrap().as_deref(), Some("outer"));
+    assert_eq!(reader.get("dropped").unwrap(), None);
+    assert_eq!(reader.get("removed").unwrap(), None);
+}
+
+#[test]
+fn rolled_back_key_neither_conflicts_with_nor_masks_a_newer_commit() {
+    let dir = TempDir::new("savepoint-conflict");
+    let store = MvccStore::open(dir.wal()).unwrap();
+    let mut first = store.begin().unwrap();
+    first.savepoint("before").unwrap();
+    first.set("shared", "discard").unwrap();
+    let mut second = store.begin().unwrap();
+    second.set("shared", "second").unwrap();
+    second.commit().unwrap();
+    first.rollback_to("before").unwrap();
+    assert_eq!(first.get("shared").unwrap(), None);
+    first.set("kept", "first").unwrap();
+    first.commit().unwrap();
+    drop(store);
+    let reopened = MvccStore::open(dir.wal()).unwrap();
+    let reader = reopened.begin().unwrap();
+    assert_eq!(reader.get("shared").unwrap().as_deref(), Some("second"));
+    assert_eq!(reader.get("kept").unwrap().as_deref(), Some("first"));
+}
+
+#[test]
+fn every_wal_cut_through_savepoint_compensation_and_commit_replays_atomically() {
+    let dir = TempDir::new("savepoint-wal-cuts");
+    let path = dir.wal();
+    let store = MvccStore::open(&path).unwrap();
+    let mut base = store.begin().unwrap();
+    base.set("kept", "durable-old").unwrap();
+    base.commit().unwrap();
+    let mut txn = store.begin().unwrap();
+    txn.set("kept", "durable-new").unwrap();
+    txn.savepoint("before").unwrap();
+    txn.set("kept", "discard").unwrap();
+    txn.set("transient", "discard").unwrap();
+    let undo_start = fs::metadata(&path).unwrap().len() as usize;
+    txn.rollback_to("before").unwrap();
+    txn.commit().unwrap();
+    drop(store);
+    let log = fs::read(&path).unwrap();
+    let torn = dir.0.join("torn.wal");
+    for cut in undo_start..=log.len() {
+        fs::write(&torn, &log[..cut]).unwrap();
+        let recovered = MvccStore::open(&torn).unwrap();
+        assert_eq!(
+            recovered.get_at("transient", u64::MAX).unwrap(),
+            None,
+            "cut={cut}"
+        );
+        let expected = if cut == log.len() {
+            "durable-new"
+        } else {
+            "durable-old"
+        };
+        assert_eq!(
+            recovered.get_at("kept", u64::MAX).unwrap().as_deref(),
+            Some(expected),
+            "cut={cut}"
+        );
+    }
+}
+
+#[test]
 fn long_reader_keeps_a_stable_snapshot_without_phantoms() {
     let dir = TempDir::new("snapshot");
     let store = MvccStore::open(dir.wal()).unwrap();

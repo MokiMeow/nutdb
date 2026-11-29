@@ -19,17 +19,18 @@ pub struct Plan {
 }
 
 pub fn plan_select(select: &Select, schema: &Schema) -> Plan {
-    let primary = &schema.columns[schema.primary_index()].name;
-    let access = select
-        .filter
-        .as_ref()
-        .and_then(|expr| primary_equality(expr, primary))
-        .map(Access::PrimaryKey)
-        .unwrap_or(Access::FullScan);
     Plan {
-        access,
+        access: plan_access(select.filter.as_ref(), schema),
         select: select.clone(),
     }
+}
+
+pub(super) fn plan_access(filter: Option<&Expr>, schema: &Schema) -> Access {
+    let primary = &schema.columns[schema.primary_index()].name;
+    filter
+        .and_then(|expr| primary_equality(expr, primary))
+        .map(Access::PrimaryKey)
+        .unwrap_or(Access::FullScan)
 }
 
 fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
@@ -50,28 +51,47 @@ fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
 
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.access {
-            Access::FullScan => write!(formatter, "Scan(table={})", self.select.table)?,
-            Access::PrimaryKey(value) => write!(
-                formatter,
-                "IndexLookup(table={}, primary_key={value})",
-                self.select.table
-            )?,
-        }
-        if self.select.filter.is_some() {
-            write!(formatter, " -> Filter")?;
-        }
-        write!(formatter, " -> Project")?;
-        if let Some((column, ascending)) = &self.select.order_by {
-            write!(
-                formatter,
-                " -> Sort({column} {})",
-                if *ascending { "ASC" } else { "DESC" }
-            )?;
-        }
-        if let Some(limit) = self.select.limit {
-            write!(formatter, " -> Limit({limit})")?;
-        }
-        Ok(())
+        write!(formatter, "{}", self.access.describe(&self.select.table))?;
+        format_select_tail(&self.select, formatter)
     }
+}
+
+impl Access {
+    pub(super) fn describe(&self, table: &str) -> String {
+        match self {
+            Self::FullScan => format!("Scan(table={table})"),
+            Self::PrimaryKey(value) => format!("IndexLookup(table={table}, primary_key={value})"),
+        }
+    }
+}
+
+pub(super) fn format_select_tail(
+    select: &Select,
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    if select.filter.is_some() {
+        write!(formatter, " -> Filter")?;
+    }
+    if select.is_grouped() {
+        write!(
+            formatter,
+            " -> Aggregate(group_by={})",
+            select.group_by.join(",")
+        )?;
+    } else if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
+        let direction = if *ascending { "ASC" } else { "DESC" };
+        return write!(
+            formatter,
+            " -> TopN({column} {direction}, limit={limit}) -> Project"
+        );
+    }
+    write!(formatter, " -> Project")?;
+    if let Some((column, ascending)) = &select.order_by {
+        let direction = if *ascending { "ASC" } else { "DESC" };
+        write!(formatter, " -> Sort({column} {direction})")?;
+    }
+    if let Some(limit) = select.limit {
+        write!(formatter, " -> Limit({limit})")?;
+    }
+    Ok(())
 }

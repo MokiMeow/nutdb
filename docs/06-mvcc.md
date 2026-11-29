@@ -45,6 +45,26 @@ the WAL repair path; a complete write batch with no commit is ignored. Thus a
 crash immediately before the commit record has no partial effect, while a crash
 immediately after its `fsync` recovers the complete transaction.
 
+## Savepoint recovery
+
+Savepoints remember positions in the transaction's private undo history.
+Rolling back to a marker appends compensating writes to restore any earlier
+private value or tombstone. For a key introduced after the marker, the
+compensation removes it from the pending write set:
+
+```text
+Forget [0x15][transaction ID: u64][key length: u32][key bytes]
+```
+
+The payload keeps the usual WAL framing and checksum. Recovery applies
+`Forget` only to an active transaction's pending writes. Commit syncs
+the compensation along with the rest of the journal before publishing the
+restored overlay. Crash tests cut the WAL at every byte through rollback
+and commit, and separately inject an append failure.
+
+Current readers accept older logs. Older binaries reject the new tag
+when opening a log that contains a `Forget` record.
+
 ## Watermark and GC
 
 The watermark is the oldest snapshot among active transactions. A version whose

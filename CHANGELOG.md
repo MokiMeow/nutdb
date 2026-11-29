@@ -6,7 +6,39 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Optional `RETURNING` projections for insert, upsert, update, and delete.
+
+- Primary-key upserts with `ON CONFLICT DO NOTHING` and `DO UPDATE`,
+  including values from `excluded`.
+
+- Primary-key lookup for UPDATE and DELETE and non-executing EXPLAIN plans
+  for both statements.
+
+- Local SQL REPL with savepoint recovery across failed inputs and scalar NULL
+  predicates for filtering, joins, updates and deletes.
+
+- Named savepoints in explicit transactions, with rollback of partial SQL
+  statements and WAL recovery of the restored write set.
+
+- Two-table inner and left hash joins with qualified names, aliases, self-joins,
+  grouped results, and bounded ordered limits.
+
+- Streaming COUNT, SUM, MIN, and MAX with GROUP BY, alias ordering, and an
+  Aggregate stage in EXPLAIN.
+
+- Bounded TopN sorting for `ORDER BY ... LIMIT`, visible in `EXPLAIN` and
+  fed directly by the ordered MVCC scan.
+
 ### Fixed
+
+- Set accepted cluster connections to blocking mode so reads wait for the
+  complete request frame on Windows as well as Linux.
+
+- Validate UPDATE and DELETE before writing row records, and resolve WHERE
+  columns and UPDATE assignments even on empty tables.
+
 - Preserve Raft log suffixes on delayed heartbeats and short matching batches;
   advance commit only through the request's matched prefix, reject committed
   conflicts, and avoid indexing a leader log with a longer follower's length.
