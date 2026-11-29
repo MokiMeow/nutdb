@@ -8,7 +8,7 @@
 //! later `COMMIT`.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -191,6 +191,7 @@ fn execute_data(txn: &mut Transaction, statement: Statement) -> io::Result<SqlRe
                 return Ok(SqlResult::Explain(plan.to_string()));
             }
             let schema = load_schema(txn, &select.table)?;
+            validate_filter(select.filter.as_ref(), &schema)?;
             if select.is_grouped() {
                 GroupedQuery::bind(&select, &schema)?;
             }
@@ -244,6 +245,7 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
         return execute_selection(&plan.select, &plan.scope, |visit| plan.visit(txn, visit));
     }
     let schema = load_schema(txn, &select.table)?;
+    validate_filter(select.filter.as_ref(), &schema)?;
     let plan = plan_select(select, &schema);
     execute_selection(select, &schema, |visit| {
         visit_matching_rows(txn, &schema, &plan, visit)
@@ -382,41 +384,64 @@ fn update(
     filter: Option<Expr>,
 ) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    let rows = all_rows(txn, &schema)?;
-    let mut affected = 0;
-    for (old_key, mut row) in rows {
+    let assignments = assignments
+        .into_iter()
+        .map(|(column, value)| {
+            let index = require_column(&schema, &column)?;
+            check_type(&value, &schema.columns[index].data_type)?;
+            Ok((index, value))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    validate_filter(filter.as_ref(), &schema)?;
+    let mut changes = Vec::new();
+    let mut new_keys = HashSet::new();
+    txn.visit_prefix(&row_prefix(&schema.name), |old_key, encoded| {
+        let mut row = decode_row(encoded, &schema)?;
         if !matches_filter(filter.as_ref(), &row, &schema)? {
-            continue;
+            return Ok(());
         }
-        for (column, value) in &assignments {
-            let index = schema
-                .column_index(column)
-                .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))?;
-            check_type(value, &schema.columns[index].data_type)?;
-            row[index] = value.clone();
+        for (index, value) in &assignments {
+            row[*index] = value.clone();
         }
         let new_key = row_key(&schema, &row)?;
+        if new_key != old_key && !new_keys.insert(new_key.clone()) {
+            return Err(input("sql: duplicate primary key"));
+        }
+        changes.push((old_key.to_owned(), new_key, row));
+        Ok(())
+    })
+    .map_err(txn_error)?;
+    for key in &new_keys {
+        if txn.get(key).map_err(txn_error)?.is_some() {
+            return Err(input("sql: duplicate primary key"));
+        }
+    }
+    // Semantic failures have been checked before appending any row record.
+    let affected = changes.len();
+    for (old_key, new_key, row) in changes {
         if new_key != old_key {
-            if txn.get(&new_key).map_err(txn_error)?.is_some() {
-                return Err(input("sql: duplicate primary key"));
-            }
             txn.delete(old_key).map_err(txn_error)?;
         }
         txn.set(new_key, encode_row(&row)).map_err(txn_error)?;
-        affected += 1;
     }
     Ok(SqlResult::Affected(affected))
 }
 
 fn delete(txn: &mut Transaction, table: &str, filter: Option<Expr>) -> io::Result<SqlResult> {
     let schema = load_schema(txn, table)?;
-    let rows = all_rows(txn, &schema)?;
-    let mut affected = 0;
-    for (key, row) in rows {
+    validate_filter(filter.as_ref(), &schema)?;
+    let mut keys = Vec::new();
+    txn.visit_prefix(&row_prefix(&schema.name), |key, encoded| {
+        let row = decode_row(encoded, &schema)?;
         if matches_filter(filter.as_ref(), &row, &schema)? {
-            txn.delete(key).map_err(txn_error)?;
-            affected += 1;
+            keys.push(key.to_owned());
         }
+        Ok(())
+    })
+    .map_err(txn_error)?;
+    let affected = keys.len();
+    for key in keys {
+        txn.delete(key).map_err(txn_error)?;
     }
     Ok(SqlResult::Affected(affected))
 }
@@ -482,6 +507,24 @@ pub(super) fn matches_filter(
     Ok(eval(filter, row, schema)? == Value::Boolean(true))
 }
 
+fn require_column(schema: &Schema, column: &str) -> io::Result<usize> {
+    schema
+        .column_index(column)
+        .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))
+}
+
+fn validate_filter(filter: Option<&Expr>, schema: &Schema) -> io::Result<()> {
+    match filter {
+        Some(Expr::Column(column)) => require_column(schema, column).map(|_| ()),
+        Some(Expr::Not(expr) | Expr::IsNull { expr, .. }) => validate_filter(Some(expr), schema),
+        Some(Expr::Binary { left, right, .. }) => {
+            validate_filter(Some(left), schema)?;
+            validate_filter(Some(right), schema)
+        }
+        Some(Expr::Literal(_)) | None => Ok(()),
+    }
+}
+
 fn eval(expr: &Expr, row: &[Value], schema: &Schema) -> io::Result<Value> {
     match expr {
         Expr::Literal(value) => Ok(value.clone()),
@@ -494,12 +537,7 @@ fn eval(expr: &Expr, row: &[Value], schema: &Schema) -> io::Result<Value> {
             let is_null = eval(expr, row, schema)? == Value::Null;
             Ok(Value::Boolean(is_null != *negated))
         }
-        Expr::Column(column) => {
-            let index = schema
-                .column_index(column)
-                .ok_or_else(|| input(&format!("sql: unknown column '{column}'")))?;
-            Ok(row[index].clone())
-        }
+        Expr::Column(column) => Ok(row[require_column(schema, column)?].clone()),
         Expr::Binary { op, left, right } => {
             let left = eval(left, row, schema)?;
             let right = eval(right, row, schema)?;

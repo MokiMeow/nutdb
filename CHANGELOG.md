@@ -24,6 +24,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fed directly by the ordered MVCC scan.
 
 ### Fixed
+
+- Validate UPDATE and DELETE before writing row records, and resolve WHERE
+  columns and UPDATE assignments even on empty tables.
+
 - Preserve Raft log suffixes on delayed heartbeats and short matching batches;
   advance commit only through the request's matched prefix, reject committed
   conflicts, and avoid indexing a leader log with a longer follower's length.

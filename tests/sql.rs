@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use nutdb::{SqlEngine, SqlResult, Value};
+use nutdb::{SqlEngine, SqlResult, Value, Wal};
 
 struct TempDir(PathBuf);
 
@@ -33,6 +33,85 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
         SqlResult::Rows { columns, rows } => (columns, rows),
         other => panic!("expected rows, got {other:?}"),
     }
+}
+
+#[test]
+fn rejected_multirow_mutations_append_no_wal_records() {
+    let dir = TempDir::new("mutation-preflight");
+    let mut engine = SqlEngine::open(dir.wal()).unwrap();
+    engine
+        .execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, value TEXT);
+             INSERT INTO t (id, value) VALUES (1, NULL);
+             INSERT INTO t (id, value) VALUES (2, 'existing');
+             BEGIN;
+             INSERT INTO t (id, value) VALUES (3, 'prior work');
+             SAVEPOINT retry;",
+        )
+        .unwrap();
+
+    let before = Wal::replay(dir.wal()).unwrap().records;
+    for (statement, message) in [
+        (
+            "UPDATE t SET id = 9 WHERE id <= 2;",
+            "duplicate primary key",
+        ),
+        (
+            "DELETE FROM t WHERE value IS NULL OR NOT value;",
+            "NOT expects a boolean",
+        ),
+    ] {
+        let error = engine.execute(statement).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(Wal::replay(dir.wal()).unwrap().records, before);
+        assert_requires_rollback(&mut engine, "COMMIT;");
+        engine.execute("ROLLBACK TO retry;").unwrap();
+        assert_eq!(Wal::replay(dir.wal()).unwrap().records, before);
+    }
+    engine.execute("COMMIT;").unwrap();
+    drop(engine);
+
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let selected = reopened.execute("SELECT id FROM t ORDER BY id;").unwrap();
+    assert_eq!(
+        rows(&selected[0]).1,
+        &[1, 2, 3].map(|id| vec![Value::Integer(id)])
+    );
+}
+
+#[test]
+fn mutation_and_read_columns_are_resolved_on_empty_relations() {
+    let dir = TempDir::new("empty-mutation-preflight");
+    let mut engine = SqlEngine::open(dir.wal()).unwrap();
+    engine
+        .execute("CREATE TABLE t (id INT PRIMARY KEY, label TEXT);")
+        .unwrap();
+    for (statement, expected) in [
+        ("UPDATE t SET missing = 5;", "unknown column"),
+        ("UPDATE t SET label = 5;", "wrong column type"),
+        (
+            "UPDATE t SET label = 'x' WHERE missing IS NULL;",
+            "unknown column",
+        ),
+        ("DELETE FROM t WHERE NOT missing;", "unknown column"),
+        (
+            "SELECT id FROM t WHERE missing IS NOT NULL;",
+            "unknown column",
+        ),
+        (
+            "EXPLAIN SELECT id FROM t WHERE missing IS NULL;",
+            "unknown column",
+        ),
+    ] {
+        let error = engine.execute(statement).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert_eq!(
+        engine
+            .execute("UPDATE t SET label = 'x' WHERE id = 7; DELETE FROM t;")
+            .unwrap(),
+        [SqlResult::Affected(0), SqlResult::Affected(0)]
+    );
 }
 
 #[test]

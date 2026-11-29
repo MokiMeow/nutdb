@@ -94,12 +94,11 @@ including reads, `BEGIN`, `RELEASE`, and `COMMIT`, fail with
 `sql: transaction is aborted; ROLLBACK required`.
 
 Use `ROLLBACK` to close that transaction, or `ROLLBACK TO` to recover an
-existing savepoint. A full `ROLLBACK` discards **all**
-changes since `BEGIN`, including earlier successful statements, newly created
-tables, and any rows already modified by the failing statement. For example,
-an `UPDATE` that changes the first row but encounters a duplicate primary key
-on the second cannot later be committed. Dropping the engine without rollback
-also leaves those writes uncommitted; reopening ignores them during WAL replay.
+existing savepoint. A full `ROLLBACK` discards **all** changes since `BEGIN`,
+including earlier successful statements and newly created tables. `UPDATE` and
+`DELETE` check column names, assignments, predicates, and primary-key conflicts
+before appending row changes. If storage fails during append, reopening
+ignores uncommitted writes during WAL replay.
 
 For a table `t` with at least two rows, execute each line in a separate call:
 
@@ -112,9 +111,10 @@ ROLLBACK;
 BEGIN;
 ```
 
-The `UPDATE` fails because multiple rows cannot acquire the same primary key.
-The `COMMIT` is rejected. `ROLLBACK` discards the `INSERT` and every partial
-`UPDATE` write; the next `BEGIN` starts a new transaction.
+The `UPDATE` fails before appending any row records because multiple rows
+cannot acquire the same primary key. The `COMMIT` is rejected. `ROLLBACK`
+discards the earlier `INSERT`, and the next `BEGIN` starts a new transaction.
+[SQLite statement conflict handling](https://www.sqlite.org/lang_conflict.html)
 
 `COMMIT` and `ROLLBACK` with no active transaction
 return an error but do not prevent the next `BEGIN`. Storage errors from closing
