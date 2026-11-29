@@ -36,6 +36,50 @@ fn rows(result: &SqlResult) -> (&[String], &[Vec<Value>]) {
 }
 
 #[test]
+fn legacy_sql_wal_accepts_portable_writes_and_reopens() {
+    // The first 572 bytes came from Windows revision 36a564c. The rest were
+    // written independently by Windows x86-64 and Linux AArch64.
+    let reference = include_bytes!("fixtures/ledger-interchange.bin");
+    let dir = TempDir::new("ledger-interchange");
+    fs::write(dir.wal(), &reference[..572]).unwrap();
+    let select = "SELECT id, balance, note FROM ledger ORDER BY id;";
+    let text = |s: &str| Value::Text(s.into());
+    let int = Value::Integer;
+    // Each command in the interchange trace was a new CLI invocation.
+    let execute = |sql: &str| SqlEngine::open(dir.wal()).unwrap().execute(sql).unwrap();
+    let saved = execute(select);
+    assert_eq!(
+        rows(&saved[0]).1,
+        &[
+            vec![int(1), int(30), text("first")],
+            vec![int(2), int(41), text("second")],
+            vec![int(3), Value::Null, text("café")],
+        ]
+    );
+    for statement in [
+        "UPDATE ledger SET balance = 37 WHERE id = 1 RETURNING id, balance;",
+        "INSERT INTO ledger (id,balance,note) VALUES (2,51,'unused') ON CONFLICT (id) DO UPDATE SET balance = excluded.balance RETURNING id,balance;",
+        "DELETE FROM ledger WHERE id = 3 RETURNING id;",
+        "INSERT INTO ledger (id,balance,note) VALUES (4,NULL,'東京') RETURNING id,note;",
+    ] {
+        execute(statement);
+    }
+    assert_eq!(fs::read(dir.wal()).unwrap().as_slice(), reference);
+
+    let mut reopened = SqlEngine::open(dir.wal()).unwrap();
+    let saved = reopened.execute(select).unwrap();
+    assert_eq!(
+        rows(&saved[0]).1,
+        &[
+            vec![int(1), int(37), text("first")],
+            vec![int(2), int(51), text("second")],
+            vec![int(4), Value::Null, text("東京")],
+        ]
+    );
+    assert_eq!(fs::read(dir.wal()).unwrap().as_slice(), reference);
+}
+
+#[test]
 fn standalone_reads_and_explain_leave_the_wal_unchanged() {
     let dir = TempDir::new("sql-snapshot-reads");
     let mut engine = SqlEngine::open(dir.wal()).unwrap();
