@@ -135,7 +135,10 @@ impl Pager {
 
     fn ensure_loaded(&mut self, id: PageId) -> io::Result<()> {
         if id >= self.pages {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "pager: page not found"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "pager: page not found",
+            ));
         }
         if self.cache.contains_key(&id) {
             return Ok(());

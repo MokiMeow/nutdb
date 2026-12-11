@@ -127,15 +127,23 @@ mod tests {
 
     #[test]
     fn delete_round_trips() {
-        let command = Command::Delete { key: "user:1".into() };
+        let command = Command::Delete {
+            key: "user:1".into(),
+        };
         assert_eq!(Command::decode(&command.encode()).unwrap(), command);
     }
 
     #[test]
     fn handles_unicode_and_empty_values() {
         for command in [
-            Command::Set { key: "ключ".into(), value: "значение".into() },
-            Command::Set { key: "k".into(), value: String::new() },
+            Command::Set {
+                key: "ключ".into(),
+                value: "значение".into(),
+            },
+            Command::Set {
+                key: "k".into(),
+                value: String::new(),
+            },
         ] {
             assert_eq!(Command::decode(&command.encode()).unwrap(), command);
         }

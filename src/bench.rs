@@ -80,8 +80,14 @@ pub fn run() -> io::Result<()> {
 
     println!("\n| benchmark | result |");
     println!("|---|---:|");
-    println!("| single writes, fsync each | {:.0} ops/s |", rate(WRITE_COUNT, ungrouped));
-    println!("| group commit, one fsync | {:.0} ops/s |", rate(WRITE_COUNT, grouped));
+    println!(
+        "| single writes, fsync each | {:.0} ops/s |",
+        rate(WRITE_COUNT, ungrouped)
+    );
+    println!(
+        "| group commit, one fsync | {:.0} ops/s |",
+        rate(WRITE_COUNT, grouped)
+    );
     println!("| MVCC snapshot reads with writer | {mvcc_reads:.0} ops/s |");
     println!(
         "| single write latency | {:.3} ms/op |",
@@ -276,10 +282,7 @@ impl BenchDir {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "clock before epoch"))?
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "nutdb-bench-{}-{nonce}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("nutdb-bench-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self(path))
     }

@@ -119,7 +119,11 @@ fn torn_write_is_discarded_and_earlier_writes_survive() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.get("safe:1"), Some("one"), "committed data must survive");
+    assert_eq!(
+        store.get("safe:1"),
+        Some("one"),
+        "committed data must survive"
+    );
     assert_eq!(store.get("safe:2"), Some("two"));
     assert_eq!(store.len(), 2, "the torn record must not appear");
 

@@ -11,10 +11,8 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "nutdb-storage-{name}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("nutdb-storage-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
@@ -35,10 +33,12 @@ impl Drop for TempDir {
 fn persisted_unicode_records_match_the_documented_disk_format() {
     // UTF-8 byte counts, little-endian fields and IEEE CRC-32 checked with Python struct and zlib.
     const SET: &[u8] = &[
-        0x11, 0, 0, 0, 0x68, 0xfe, 0xc2, 0xb2, 0x01, 2, 0, 0, 0, 0xcf, 0x80,
-        6, 0, 0, 0, 0xe6, 0x9d, 0xb1, 0xe4, 0xba, 0xac,
+        0x11, 0, 0, 0, 0x68, 0xfe, 0xc2, 0xb2, 0x01, 2, 0, 0, 0, 0xcf, 0x80, 6, 0, 0, 0, 0xe6,
+        0x9d, 0xb1, 0xe4, 0xba, 0xac,
     ];
-    const DELETE: &[u8] = &[7, 0, 0, 0, 0xfd, 0x27, 0xe1, 0xe6, 0x02, 2, 0, 0, 0, 0xcf, 0x80];
+    const DELETE: &[u8] = &[
+        7, 0, 0, 0, 0xfd, 0x27, 0xe1, 0xe6, 0x02, 2, 0, 0, 0, 0xcf, 0x80,
+    ];
     let dir = TempDir::new("unicode-record-vector");
     let path = dir.wal();
     fs::write(&path, SET).unwrap();
@@ -142,12 +142,7 @@ fn repeated_checkpoints_bound_the_wal() {
     let mut store = Store::open(&path).unwrap();
     for round in 0..20 {
         store
-            .set_batch((0..50).map(|i| {
-                (
-                    format!("key-{i:03}"),
-                    format!("round-{round}-value-{i}"),
-                )
-            }))
+            .set_batch((0..50).map(|i| (format!("key-{i:03}"), format!("round-{round}-value-{i}"))))
             .unwrap();
         store.checkpoint().unwrap();
         assert_eq!(store.wal_size().unwrap(), 0);

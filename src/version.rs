@@ -17,6 +17,8 @@ impl Version {
     }
 
     pub fn last_modified(&self) -> u64 {
-        self.deleted_at.unwrap_or(self.created_at).max(self.created_at)
+        self.deleted_at
+            .unwrap_or(self.created_at)
+            .max(self.created_at)
     }
 }

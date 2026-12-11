@@ -153,7 +153,9 @@ fn loopback_request_can_arrive_in_two_writes() {
     let cluster = TestCluster::start_sized("split-frame", 1);
     let mut client = TcpStream::connect(cluster.addresses[&1]).unwrap();
     client.set_nodelay(true).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
     client.write_all(&4u32.to_be_bytes()).unwrap();
     thread::sleep(Duration::from_millis(80));
     client.write_all(b"PING").unwrap();
