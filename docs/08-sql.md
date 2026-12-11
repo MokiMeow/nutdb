@@ -20,9 +20,9 @@ The planner recognizes primary-key equality with a literal and emits
 The scan feeds matching rows directly to the selection operator. A full sort
 materializes its input. For `ORDER BY ... LIMIT`, `EXPLAIN` reports `TopN`.
 The executor feeds rows directly from the MVCC snapshot into a max-heap that
-keeps at most the requested number of rows. Ties retain scan order, and NULLs
-sort first in ascending order and last in descending order. The scan still
-visits every candidate so a filter error cannot disappear behind a limit.
+keeps at most the page size plus the offset. Ties retain scan order, and NULLs
+sort first in ascending order and last in descending order. Filtered scans still
+visit every candidate so a filter error cannot disappear behind a limit.
 This follows the bounded-heap approach in
 [PostgreSQL's tuplesort](https://doxygen.postgresql.org/tuplesort_8c_source.html).
 
@@ -269,7 +269,12 @@ must be nonnegative integers. Filtering, joining, grouping and ordering
 happen before pagination. Use a unique sort key and a single snapshot
 for consistent pages across concurrent writes.
 
-An unordered scan can discard the prefix as it reads. With ORDER BY and
+For a single table without a filter, ordering or grouping, EXPLAIN shows
+`PageScan`. It skips visible keys before decoding row contents and stops at
+the end of the page. A transaction's private inserts and replacements count
+once, and deletions do not count. Skipped rows are not inspected for decode
+errors. Use a full scan to read every row. Large offsets still walk the keys.
+ With ORDER BY and
 LIMIT, the heap holds at most the offset plus the page size (zero for an
 empty page). Deep pages cost more. For sequential traversal on a unique
 key, prefer `WHERE id > 50 ORDER BY id LIMIT 25` using the last ID seen.

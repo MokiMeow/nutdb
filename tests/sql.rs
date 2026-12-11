@@ -1457,3 +1457,64 @@ fn pages_match_slices_after_filter_sort_join_and_grouping() {
     assert!(sql.execute("SELECT * FROM t OFFSET -1;").is_err());
     assert!(sql.execute("SELECT * FROM t OFFSET;").is_err());
 }
+
+#[test]
+fn plain_pages_count_only_visible_rows_across_private_and_committed_keys() {
+    let dir = TempDir::new("visible-pages");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT);
+         INSERT INTO items (id, name) VALUES ('b', 'old');
+         INSERT INTO items (id, name) VALUES ('c', 'deleted');
+         INSERT INTO items (id, name) VALUES ('e', 'original');
+         BEGIN;
+         INSERT INTO items (id, name) VALUES ('a', 'first');
+         UPDATE items SET name = 'new' WHERE id = 'b';
+         DELETE FROM items WHERE id = 'c';
+         INSERT INTO items (id, name) VALUES ('d', 'middle');
+         INSERT INTO items (id, name) VALUES ('f', 'tail');",
+    )
+    .unwrap();
+    for projection in ["*", "name, id, name"] {
+        let query = format!("SELECT {projection} FROM items");
+        let all = sql.execute(&format!("{query};")).unwrap();
+        let (names, data) = rows(&all[0]);
+        assert_eq!(data.len(), 5);
+        for offset in 0..=6 {
+            for limit in [0, 1, 2, 6] {
+                let page = sql
+                    .execute(&format!("{query} LIMIT {limit} OFFSET {offset};"))
+                    .unwrap();
+                assert_eq!(
+                    rows(&page[0]),
+                    (names, &data[offset.min(5)..(offset + limit).min(5)])
+                );
+            }
+        }
+    }
+    let plans = sql
+        .execute(
+            "EXPLAIN SELECT * FROM items LIMIT 2 OFFSET 3;
+        EXPLAIN SELECT id FROM items OFFSET 1;
+        EXPLAIN SELECT * FROM items WHERE id != 'b' LIMIT 1;",
+        )
+        .unwrap();
+    assert_eq!(
+        plans[0],
+        SqlResult::Explain("PageScan(table=ITEMS, offset=3, limit=2) -> Project".into())
+    );
+    assert_eq!(
+        plans[1],
+        SqlResult::Explain("PageScan(table=ITEMS, offset=1) -> Project".into())
+    );
+    assert_eq!(
+        plans[2],
+        SqlResult::Explain("Scan(table=ITEMS) -> Filter -> Project -> Limit(1)".into())
+    );
+    let empty = sql
+        .execute("SELECT * FROM items LIMIT 2 OFFSET 2147483647;")
+        .unwrap();
+    assert!(rows(&empty[0]).1.is_empty());
+    sql.execute("ROLLBACK;").unwrap();
+    assert!(sql.execute("SELECT missing FROM items LIMIT 0;").is_err());
+}

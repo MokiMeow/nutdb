@@ -49,8 +49,32 @@ fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
     }
 }
 
+impl Plan {
+    // Predicates must still evaluate every candidate to report errors. Joins,
+    // grouping and ordering also break the visible-key to result-row mapping.
+    pub(super) fn pages_at_scan(&self) -> bool {
+        matches!(self.access, Access::FullScan)
+            && self.select.join.is_none()
+            && self.select.filter.is_none()
+            && self.select.order_by.is_none()
+            && !self.select.is_grouped()
+            && (self.select.limit.is_some() || self.select.offset != 0)
+    }
+}
+
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.pages_at_scan() {
+            write!(
+                formatter,
+                "PageScan(table={}, offset={}",
+                self.select.table, self.select.offset
+            )?;
+            if let Some(limit) = self.select.limit {
+                write!(formatter, ", limit={limit}")?;
+            }
+            return write!(formatter, ") -> Project");
+        }
         write!(formatter, "{}", self.access.describe(&self.select.table))?;
         format_select_tail(&self.select, formatter)
     }

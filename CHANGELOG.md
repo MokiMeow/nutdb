@@ -7,6 +7,7 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Stop plain SQL scans after the requested page and show `PageScan` in EXPLAIN.
 - Page SQL results with OFFSET, including joins and grouped queries.
 
 - Optional `RETURNING` projections for insert, upsert, update, and delete.

@@ -419,6 +419,20 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     let schema = load_schema(txn, &select.table)?;
     validate_filter(select.filter.as_ref(), &schema)?;
     let plan = plan_select(select, &schema);
+    if plan.pages_at_scan() {
+        let mut page = Vec::new();
+        txn.visit_prefix_page(
+            &row_prefix(&schema.name),
+            select.offset,
+            select.limit.unwrap_or(usize::MAX),
+            |_, encoded, _| {
+                page.push(decode_row(encoded, &schema)?);
+                Ok(())
+            },
+        )
+        .map_err(txn_error)?;
+        return project_rows(&schema, &select.projection, page);
+    }
     execute_selection(select, &schema, |visit| {
         visit_matching_rows(txn, &schema, &plan, visit)
     })
@@ -484,12 +498,21 @@ fn project_rows(
     columns: &Projection,
     materialized: Vec<Row>,
 ) -> io::Result<SqlResult> {
-    let (columns, indexes) = projection(schema, columns)?;
+    let (names, indexes) = projection(schema, columns)?;
+    if matches!(columns, Projection::All) {
+        return Ok(SqlResult::Rows {
+            columns: names,
+            rows: materialized,
+        });
+    }
     let rows = materialized
         .into_iter()
         .map(|row| indexes.iter().map(|index| row[*index].clone()).collect())
         .collect();
-    Ok(SqlResult::Rows { columns, rows })
+    Ok(SqlResult::Rows {
+        columns: names,
+        rows,
+    })
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
