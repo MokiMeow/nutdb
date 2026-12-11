@@ -445,12 +445,22 @@ fn execute_selection(
         })
         .transpose()?;
     if let (Some((index, ascending)), Some(limit)) = (order, select.limit) {
-        let materialized = top_rows(index, ascending, limit, visit)?;
+        let capacity = if limit == 0 {
+            0
+        } else {
+            limit.saturating_add(select.offset)
+        };
+        let mut materialized = top_rows(index, ascending, capacity, visit)?;
+        materialized.drain(..select.offset.min(materialized.len()));
         return project_rows(schema, &select.projection, materialized);
     }
     let mut rows = Vec::new();
+    // Only unordered scans can discard the prefix before sorting.
+    let mut skip = if order.is_none() { select.offset } else { 0 };
     visit(&mut |row| {
-        if select.limit.is_none_or(|limit| rows.len() < limit) {
+        if skip > 0 {
+            skip -= 1;
+        } else if select.limit.is_none_or(|limit| rows.len() < limit) {
             rows.push(row);
         }
         Ok(())
@@ -464,6 +474,7 @@ fn execute_selection(
                 order.reverse()
             }
         });
+        rows.drain(..select.offset.min(rows.len()));
     }
     project_rows(schema, &select.projection, rows)
 }

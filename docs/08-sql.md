@@ -260,3 +260,16 @@ Whole-batch parsing and stopping at the first execution error are also described
 in its [query-message documentation](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT).
 nutdb requires explicit rollback after failure and preserves per-statement
 autocommit for multi-statement inputs. Use savepoints for nested scopes.
+
+### Page a result
+
+`SELECT * FROM orders ORDER BY id LIMIT 25 OFFSET 50;` returns up to
+25 rows after skipping 50. OFFSET also works without LIMIT. Both counts
+must be nonnegative integers. Filtering, joining, grouping and ordering
+happen before pagination. Use a unique sort key and a single snapshot
+for consistent pages across concurrent writes.
+
+An unordered scan can discard the prefix as it reads. With ORDER BY and
+LIMIT, the heap holds at most the offset plus the page size (zero for an
+empty page). Deep pages cost more. For sequential traversal on a unique
+key, prefer `WHERE id > 50 ORDER BY id LIMIT 25` using the last ID seen.

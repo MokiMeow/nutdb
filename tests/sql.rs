@@ -1423,3 +1423,37 @@ fn errors_do_not_undo_earlier_commits_or_execute_later_statements() {
         );
     }
 }
+
+#[test]
+fn pages_match_slices_after_filter_sort_join_and_grouping() {
+    let dir = TempDir::new("pages");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, score INT);
+        INSERT INTO t (id, score) VALUES (1, 20);
+        INSERT INTO t (id, score) VALUES (2, 10);
+        INSERT INTO t (id, score) VALUES (3, 20);",
+    )
+    .unwrap();
+    for query in [
+        "SELECT * FROM t",
+        "SELECT id FROM t WHERE score = 20",
+        "SELECT id FROM t ORDER BY score DESC",
+        "SELECT score, COUNT(*) FROM t GROUP BY score ORDER BY score",
+        "SELECT a.id FROM t AS a JOIN t AS b ON a.id = b.id ORDER BY a.id",
+    ] {
+        let all = sql.execute(&format!("{query};")).unwrap();
+        let data = rows(&all[0]).1;
+        for offset in 0..=data.len() + 1 {
+            let start = offset.min(data.len());
+            let page = sql
+                .execute(&format!("{query} LIMIT 1 OFFSET {offset};"))
+                .unwrap();
+            assert_eq!(rows(&page[0]).1, &data[start..(start + 1).min(data.len())]);
+            let tail = sql.execute(&format!("{query} OFFSET {offset};")).unwrap();
+            assert_eq!(rows(&tail[0]).1, &data[start..]);
+        }
+    }
+    assert!(sql.execute("SELECT * FROM t OFFSET -1;").is_err());
+    assert!(sql.execute("SELECT * FROM t OFFSET;").is_err());
+}

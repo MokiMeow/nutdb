@@ -13,6 +13,7 @@ pub(super) struct GroupedQuery {
     columns: Vec<String>,
     order: Option<(usize, bool)>,
     limit: Option<usize>,
+    offset: usize,
     groups: BTreeMap<Vec<Value>, Vec<Cell>>,
 }
 
@@ -120,6 +121,7 @@ impl GroupedQuery {
             columns,
             order,
             limit: select.limit,
+            offset: select.offset,
             groups,
         })
     }
@@ -194,6 +196,7 @@ impl GroupedQuery {
                 }
             });
         }
+        rows.drain(..self.offset.min(rows.len()));
         if let Some(limit) = self.limit {
             rows.truncate(limit);
         }

@@ -80,15 +80,27 @@ pub(super) fn format_select_tail(
         )?;
     } else if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
         let direction = if *ascending { "ASC" } else { "DESC" };
-        return write!(
+        let limit = if limit == 0 {
+            0
+        } else {
+            limit.saturating_add(select.offset)
+        };
+        write!(
             formatter,
             " -> TopN({column} {direction}, limit={limit}) -> Project"
-        );
+        )?;
+        if select.offset > 0 {
+            write!(formatter, " -> Offset({})", select.offset)?;
+        }
+        return Ok(());
     }
     write!(formatter, " -> Project")?;
     if let Some((column, ascending)) = &select.order_by {
         let direction = if *ascending { "ASC" } else { "DESC" };
         write!(formatter, " -> Sort({column} {direction})")?;
+    }
+    if select.offset > 0 {
+        write!(formatter, " -> Offset({})", select.offset)?;
     }
     if let Some(limit) = select.limit {
         write!(formatter, " -> Limit({limit})")?;
