@@ -168,6 +168,20 @@ impl GroupedQuery {
         Ok(())
     }
 
+    /// CountScan supplies the one global group's result for every COUNT(*)
+    /// alias. Keep ordinary aggregate projection, OFFSET and LIMIT semantics.
+    pub(super) fn finish_count(mut self, count: i64) -> io::Result<SqlResult> {
+        debug_assert!(self.key_indexes.is_empty());
+        debug_assert!(self
+            .fields
+            .iter()
+            .all(|field| matches!(field, Field::Measure(Aggregate::Count, None))));
+        for cells in self.groups.values_mut() {
+            cells.fill_with(|| Cell::Value(Value::Integer(count)));
+        }
+        self.finish()
+    }
+
     pub(super) fn finish(self) -> io::Result<SqlResult> {
         let mut rows = Vec::new();
         for (key, cells) in self.groups {

@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::catalog::Schema;
 
-use super::ast::{BinaryOp, Expr, Select, Value};
+use super::ast::{Aggregate, BinaryOp, Expr, Projection, Select, SelectItem, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -50,6 +50,29 @@ fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
 }
 
 impl Plan {
+    // Only COUNT(*) depends exclusively on row visibility. COUNT(column)
+    // must inspect NULLs, and a filter may still fail on an individual row.
+    pub(super) fn counts_at_scan(&self) -> bool {
+        let Projection::Aggregates(items) = &self.select.projection else {
+            return false;
+        };
+        matches!(self.access, Access::FullScan)
+            && self.select.join.is_none()
+            && self.select.filter.is_none()
+            && self.select.group_by.is_empty()
+            && !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::Aggregate {
+                        kind: Aggregate::Count,
+                        column: None,
+                        ..
+                    }
+                )
+            })
+    }
+
     // Predicates must still evaluate every candidate to report errors. Joins,
     // grouping and ordering also break the visible-key to result-row mapping.
     pub(super) fn pages_at_scan(&self) -> bool {
@@ -64,6 +87,10 @@ impl Plan {
 
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.counts_at_scan() {
+            write!(formatter, "CountScan(table={})", self.select.table)?;
+            return format_window(&self.select, formatter);
+        }
         if self.pages_at_scan() {
             write!(
                 formatter,
@@ -123,6 +150,10 @@ pub(super) fn format_select_tail(
         let direction = if *ascending { "ASC" } else { "DESC" };
         write!(formatter, " -> Sort({column} {direction})")?;
     }
+    format_window(select, formatter)
+}
+
+fn format_window(select: &Select, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     if select.offset > 0 {
         write!(formatter, " -> Offset({})", select.offset)?;
     }

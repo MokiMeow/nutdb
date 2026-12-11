@@ -1518,3 +1518,86 @@ fn plain_pages_count_only_visible_rows_across_private_and_committed_keys() {
     sql.execute("ROLLBACK;").unwrap();
     assert!(sql.execute("SELECT missing FROM items LIMIT 0;").is_err());
 }
+
+#[test]
+fn count_scan_matches_filtered_count_through_mutations_and_reopen() {
+    let dir = TempDir::new("count-scan");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    let compare = |sql: &mut SqlEngine, expected| {
+        let result = sql
+            .execute(
+                "SELECT COUNT(*) AS n, COUNT(*) AS total FROM items ORDER BY n DESC;
+             SELECT COUNT(*) AS n, COUNT(*) AS total FROM items WHERE id IS NOT NULL;",
+            )
+            .unwrap();
+        assert_eq!(result[0], result[1]);
+        assert_eq!(rows(&result[0]).1, &[vec![Value::Integer(expected); 2]]);
+    };
+    sql.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         CREATE TABLE items_extra (id INT PRIMARY KEY);
+         INSERT INTO items_extra (id) VALUES (1);",
+    )
+    .unwrap();
+    compare(&mut sql, 0);
+    sql.execute(
+        "INSERT INTO items (id, name) VALUES (1, NULL);
+         INSERT INTO items (id, name) VALUES (2, 'old');
+         BEGIN;
+         UPDATE items SET name = 'new' WHERE id = 2;
+         DELETE FROM items WHERE id = 1;
+         SAVEPOINT one;
+         INSERT INTO items (id) VALUES (3);
+         INSERT INTO items (id) VALUES (4);",
+    )
+    .unwrap();
+    compare(&mut sql, 3);
+    sql.execute("ROLLBACK TO one;").unwrap();
+    compare(&mut sql, 1);
+    sql.execute("ROLLBACK;").unwrap();
+    compare(&mut sql, 2);
+    sql.execute("DELETE FROM items WHERE id = 2;").unwrap();
+    drop(sql);
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    compare(&mut sql, 1);
+    let result = sql
+        .execute(
+            "SELECT COUNT(name) FROM items;
+         SELECT COUNT(*) FROM items LIMIT 0;
+         SELECT COUNT(*) FROM items LIMIT 1 OFFSET 1;",
+        )
+        .unwrap();
+    assert_eq!(rows(&result[0]).1, &[vec![Value::Integer(0)]]);
+    assert!(rows(&result[1]).1.is_empty() && rows(&result[2]).1.is_empty());
+}
+
+#[test]
+fn count_scan_keeps_binding_errors_and_only_counts_unfiltered_rows() {
+    let dir = TempDir::new("count-plan");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT);")
+        .unwrap();
+    let plan = sql
+        .execute("EXPLAIN SELECT COUNT(*) FROM items LIMIT 1 OFFSET 1;")
+        .unwrap();
+    assert_eq!(
+        plan[0],
+        SqlResult::Explain("CountScan(table=ITEMS) -> Offset(1) -> Limit(1)".into())
+    );
+    for query in [
+        "SELECT COUNT(*) FROM items WHERE id = 2",
+        "SELECT COUNT(name) FROM items",
+        "SELECT COUNT(*), SUM(id) FROM items",
+        "SELECT COUNT(*) FROM items GROUP BY name",
+    ] {
+        let plan = sql.execute(&format!("EXPLAIN {query};")).unwrap();
+        assert!(matches!(&plan[0], SqlResult::Explain(text) if !text.contains("CountScan")));
+    }
+    for query in [
+        "SELECT COUNT(*) AS n FROM items ORDER BY missing LIMIT 0;",
+        "SELECT COUNT(*) AS n, COUNT(*) AS n FROM items ORDER BY n;",
+    ] {
+        assert!(sql.execute(query).is_err());
+        assert!(sql.execute(&format!("EXPLAIN {query}")).is_err());
+    }
+}

@@ -419,6 +419,19 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     let schema = load_schema(txn, &select.table)?;
     validate_filter(select.filter.as_ref(), &schema)?;
     let plan = plan_select(select, &schema);
+    if plan.counts_at_scan() {
+        // Bind first so ORDER BY aliases are checked even on empty inputs.
+        let grouped = GroupedQuery::bind(select, &schema)?;
+        let mut count = 0_i64;
+        txn.visit_prefix(&row_prefix(&schema.name), |_, _| {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| input("sql: COUNT overflow"))?;
+            Ok(())
+        })
+        .map_err(txn_error)?;
+        return grouped.finish_count(count);
+    }
     if plan.pages_at_scan() {
         let mut page = Vec::new();
         txn.visit_prefix_page(

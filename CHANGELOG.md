@@ -7,6 +7,7 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Count visible keys for whole-table COUNT(*) queries without decoding row contents.
 - Stop plain SQL scans after the requested page and show `PageScan` in EXPLAIN.
 - Page SQL results with OFFSET, including joins and grouped queries.
 

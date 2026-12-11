@@ -115,6 +115,32 @@ returns one row even for empty input. A grouped empty input returns no rows.
 These semantics follow [PostgreSQL aggregate functions](https://www.postgresql.org/docs/current/functions-aggregate.html)
 and the [GROUP BY pipeline](https://www.postgresql.org/docs/current/queries-table-expressions.html).
 
+### Counting a whole table
+
+```sql
+EXPLAIN SELECT COUNT(*) AS total FROM orders;
+```
+
+`CountScan(table=ORDERS)` walks the visible keys once. It reuses the same
+snapshot and private writes as an ordinary scan, so updates count once,
+deletes disappear and a rollback restores the previous count. The result
+includes one row even for an empty table. LIMIT and OFFSET apply to that
+single result. Multiple COUNT(*) aliases share the same counter.
+
+The planner uses this path only for unfiltered counts on one table without
+grouping or other aggregates. It skips row decoding, so a count cannot
+establish that every stored value decodes correctly. Use a full SELECT to
+read the payloads. The cost still grows with the number of keys.
+
+Run `cargo run --release --example sql_count` for a local comparison.
+On an AMD EPYC 9V45 Linux VM with rustc 1.100.1, a single client counted
+16,384 rows with a 128-byte text column. Across two warm runs of 51 queries
+each, the median per run was 7.80–8.09 ms on `94d7cc9` and 131–134 µs
+with CountScan. The control query with `WHERE id IS NOT NULL` took
+8.13–8.52 ms with CountScan available and still decoded every row. Each
+measurement checked the returned count. Setup and writes were outside
+the timed regions.
+
 ## Insert or update by primary key
 
 ```sql
@@ -274,7 +300,7 @@ For a single table without a filter, ordering or grouping, EXPLAIN shows
 the end of the page. A transaction's private inserts and replacements count
 once, and deletions do not count. Skipped rows are not inspected for decode
 errors. Use a full scan to read every row. Large offsets still walk the keys.
- With ORDER BY and
-LIMIT, the heap holds at most the offset plus the page size (zero for an
+
+With ORDER BY and LIMIT, the heap holds at most the offset plus the page size (zero for an
 empty page). Deep pages cost more. For sequential traversal on a unique
 key, prefer `WHERE id > 50 ORDER BY id LIMIT 25` using the last ID seen.
