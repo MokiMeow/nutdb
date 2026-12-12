@@ -95,6 +95,7 @@ pub struct Select {
     pub group_by: Vec<String>,
     pub order_by: Option<(String, bool)>,
     pub limit: Option<usize>,
+    pub offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

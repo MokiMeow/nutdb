@@ -1423,3 +1423,295 @@ fn errors_do_not_undo_earlier_commits_or_execute_later_statements() {
         );
     }
 }
+
+#[test]
+fn pages_match_slices_after_filter_sort_join_and_grouping() {
+    let dir = TempDir::new("pages");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, score INT);
+        INSERT INTO t (id, score) VALUES (1, 20);
+        INSERT INTO t (id, score) VALUES (2, 10);
+        INSERT INTO t (id, score) VALUES (3, 20);",
+    )
+    .unwrap();
+    for query in [
+        "SELECT * FROM t",
+        "SELECT id FROM t WHERE score = 20",
+        "SELECT id FROM t ORDER BY score DESC",
+        "SELECT score, COUNT(*) FROM t GROUP BY score ORDER BY score",
+        "SELECT a.id FROM t AS a JOIN t AS b ON a.id = b.id ORDER BY a.id",
+    ] {
+        let all = sql.execute(&format!("{query};")).unwrap();
+        let data = rows(&all[0]).1;
+        for offset in 0..=data.len() + 1 {
+            let start = offset.min(data.len());
+            let page = sql
+                .execute(&format!("{query} LIMIT 1 OFFSET {offset};"))
+                .unwrap();
+            assert_eq!(rows(&page[0]).1, &data[start..(start + 1).min(data.len())]);
+            let tail = sql.execute(&format!("{query} OFFSET {offset};")).unwrap();
+            assert_eq!(rows(&tail[0]).1, &data[start..]);
+        }
+    }
+    assert!(sql.execute("SELECT * FROM t OFFSET -1;").is_err());
+    assert!(sql.execute("SELECT * FROM t OFFSET;").is_err());
+}
+
+#[test]
+fn plain_pages_count_only_visible_rows_across_private_and_committed_keys() {
+    let dir = TempDir::new("visible-pages");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT);
+         INSERT INTO items (id, name) VALUES ('b', 'old');
+         INSERT INTO items (id, name) VALUES ('c', 'deleted');
+         INSERT INTO items (id, name) VALUES ('e', 'original');
+         BEGIN;
+         INSERT INTO items (id, name) VALUES ('a', 'first');
+         UPDATE items SET name = 'new' WHERE id = 'b';
+         DELETE FROM items WHERE id = 'c';
+         INSERT INTO items (id, name) VALUES ('d', 'middle');
+         INSERT INTO items (id, name) VALUES ('f', 'tail');",
+    )
+    .unwrap();
+    for projection in ["*", "name, id, name"] {
+        let query = format!("SELECT {projection} FROM items");
+        let all = sql.execute(&format!("{query};")).unwrap();
+        let (names, data) = rows(&all[0]);
+        assert_eq!(data.len(), 5);
+        for offset in 0..=6 {
+            for limit in [0, 1, 2, 6] {
+                let page = sql
+                    .execute(&format!("{query} LIMIT {limit} OFFSET {offset};"))
+                    .unwrap();
+                assert_eq!(
+                    rows(&page[0]),
+                    (names, &data[offset.min(5)..(offset + limit).min(5)])
+                );
+            }
+        }
+    }
+    let plans = sql
+        .execute(
+            "EXPLAIN SELECT * FROM items LIMIT 2 OFFSET 3;
+        EXPLAIN SELECT id FROM items OFFSET 1;
+        EXPLAIN SELECT * FROM items WHERE id != 'b' LIMIT 1;",
+        )
+        .unwrap();
+    assert_eq!(
+        plans[0],
+        SqlResult::Explain("PageScan(table=ITEMS, offset=3, limit=2) -> Project".into())
+    );
+    assert_eq!(
+        plans[1],
+        SqlResult::Explain("PageScan(table=ITEMS, offset=1) -> Project".into())
+    );
+    assert_eq!(
+        plans[2],
+        SqlResult::Explain("Scan(table=ITEMS) -> Filter -> Project -> Limit(1)".into())
+    );
+    let empty = sql
+        .execute("SELECT * FROM items LIMIT 2 OFFSET 2147483647;")
+        .unwrap();
+    assert!(rows(&empty[0]).1.is_empty());
+    sql.execute("ROLLBACK;").unwrap();
+    assert!(sql.execute("SELECT missing FROM items LIMIT 0;").is_err());
+}
+
+#[test]
+fn count_scan_matches_filtered_count_through_mutations_and_reopen() {
+    let dir = TempDir::new("count-scan");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    let compare = |sql: &mut SqlEngine, expected| {
+        let result = sql
+            .execute(
+                "SELECT COUNT(*) AS n, COUNT(*) AS total FROM items ORDER BY n DESC;
+             SELECT COUNT(*) AS n, COUNT(*) AS total FROM items WHERE id IS NOT NULL;",
+            )
+            .unwrap();
+        assert_eq!(result[0], result[1]);
+        assert_eq!(rows(&result[0]).1, &[vec![Value::Integer(expected); 2]]);
+    };
+    sql.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);
+         CREATE TABLE items_extra (id INT PRIMARY KEY);
+         INSERT INTO items_extra (id) VALUES (1);",
+    )
+    .unwrap();
+    compare(&mut sql, 0);
+    sql.execute(
+        "INSERT INTO items (id, name) VALUES (1, NULL);
+         INSERT INTO items (id, name) VALUES (2, 'old');
+         BEGIN;
+         UPDATE items SET name = 'new' WHERE id = 2;
+         DELETE FROM items WHERE id = 1;
+         SAVEPOINT one;
+         INSERT INTO items (id) VALUES (3);
+         INSERT INTO items (id) VALUES (4);",
+    )
+    .unwrap();
+    compare(&mut sql, 3);
+    sql.execute("ROLLBACK TO one;").unwrap();
+    compare(&mut sql, 1);
+    sql.execute("ROLLBACK;").unwrap();
+    compare(&mut sql, 2);
+    sql.execute("DELETE FROM items WHERE id = 2;").unwrap();
+    drop(sql);
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    compare(&mut sql, 1);
+    let result = sql
+        .execute(
+            "SELECT COUNT(name) FROM items;
+         SELECT COUNT(*) FROM items LIMIT 0;
+         SELECT COUNT(*) FROM items LIMIT 1 OFFSET 1;",
+        )
+        .unwrap();
+    assert_eq!(rows(&result[0]).1, &[vec![Value::Integer(0)]]);
+    assert!(rows(&result[1]).1.is_empty() && rows(&result[2]).1.is_empty());
+}
+
+#[test]
+fn count_scan_keeps_binding_errors_and_only_counts_unfiltered_rows() {
+    let dir = TempDir::new("count-plan");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT);")
+        .unwrap();
+    let plan = sql
+        .execute("EXPLAIN SELECT COUNT(*) FROM items LIMIT 1 OFFSET 1;")
+        .unwrap();
+    assert_eq!(
+        plan[0],
+        SqlResult::Explain("CountScan(table=ITEMS) -> Offset(1) -> Limit(1)".into())
+    );
+    for query in [
+        "SELECT COUNT(*) FROM items WHERE id = 2",
+        "SELECT COUNT(name) FROM items",
+        "SELECT COUNT(*), SUM(id) FROM items",
+        "SELECT COUNT(*) FROM items GROUP BY name",
+    ] {
+        let plan = sql.execute(&format!("EXPLAIN {query};")).unwrap();
+        assert!(matches!(&plan[0], SqlResult::Explain(text) if !text.contains("CountScan")));
+    }
+    for query in [
+        "SELECT COUNT(*) AS n FROM items ORDER BY missing LIMIT 0;",
+        "SELECT COUNT(*) AS n, COUNT(*) AS n FROM items ORDER BY n;",
+    ] {
+        assert!(sql.execute(query).is_err());
+        assert!(sql.execute(&format!("EXPLAIN {query}")).is_err());
+    }
+}
+
+#[test]
+fn ranked_pages_match_stable_sort_with_overlay_and_reopen() {
+    let dir = TempDir::new("ranked-pages");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute(
+        "CREATE TABLE page (name TEXT, id INT PRIMARY KEY, enabled BOOL, score INT);
+         INSERT INTO page (id, name, enabled, score) VALUES (257, 'café', TRUE, -3);
+         INSERT INTO page (id, name, enabled, score) VALUES (1, '雪', FALSE, 42);
+         INSERT INTO page (id, name, enabled, score) VALUES (256, NULL, NULL, NULL);
+         INSERT INTO page (id, name, enabled, score) VALUES (-9, 'café', TRUE, 42);
+         INSERT INTO page (id, name, enabled, score) VALUES (3, '', FALSE, 0);
+         BEGIN;
+         SAVEPOINT original;
+         DELETE FROM page WHERE id = 1;
+         UPDATE page SET score = 42 WHERE id = 257;
+         INSERT INTO page (id, name, enabled, score) VALUES (9, 'line:two', NULL, -12);",
+    )
+    .unwrap();
+    let check = |sql: &mut SqlEngine| {
+        for column in ["id", "score", "enabled", "name"] {
+            for direction in ["ASC", "DESC"] {
+                let query = format!("SELECT id, name, id FROM page ORDER BY {column} {direction}");
+                let full = sql.execute(&format!("{query};")).unwrap();
+                let (names, reference) = rows(&full[0]);
+                for (limit, offset) in [(0, 3), (2, 0), (2, 2), (4, 1), (27, 0), (2, 2147483647)] {
+                    let page = sql
+                        .execute(&format!("{query} LIMIT {limit} OFFSET {offset};"))
+                        .unwrap();
+                    let start = offset.min(reference.len());
+                    let end = (start + limit).min(reference.len());
+                    assert_eq!(rows(&page[0]), (names, &reference[start..end]));
+                }
+            }
+        }
+    };
+    check(&mut sql);
+    sql.execute("ROLLBACK TO original;").unwrap();
+    check(&mut sql);
+    sql.execute("UPDATE page SET score = 17 WHERE id = 1; COMMIT;")
+        .unwrap();
+    drop(sql);
+    check(&mut SqlEngine::open(dir.wal()).unwrap());
+}
+
+#[test]
+fn ranked_pages_bind_empty_results_and_keep_filtered_errors() {
+    let dir = TempDir::new("ranked-plans");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    sql.execute("CREATE TABLE t (id INT PRIMARY KEY, label TEXT);")
+        .unwrap();
+    for query in [
+        "SELECT missing FROM t ORDER BY id LIMIT 0;",
+        "SELECT * FROM t ORDER BY missing LIMIT 0;",
+        "SELECT * FROM t ORDER BY missing LIMIT 2;",
+    ] {
+        assert!(sql.execute(query).is_err());
+    }
+    let plan = sql
+        .execute("EXPLAIN SELECT * FROM t ORDER BY label DESC LIMIT 2 OFFSET 3;")
+        .unwrap();
+    assert_eq!(
+        plan[0],
+        SqlResult::Explain(
+            "RankScan(table=T, order=LABEL DESC, limit=5) -> Offset(3) -> Fetch -> Project".into()
+        )
+    );
+    for query in [
+        "SELECT id FROM t WHERE id > 0 ORDER BY label LIMIT 1",
+        "SELECT id FROM t ORDER BY id",
+        "SELECT COUNT(*) AS n FROM t ORDER BY n LIMIT 1",
+        "SELECT a.id FROM t AS a JOIN t AS b ON a.id = b.id ORDER BY a.id LIMIT 1",
+    ] {
+        let plan = sql.execute(&format!("EXPLAIN {query};")).unwrap();
+        assert!(matches!(&plan[0], SqlResult::Explain(text) if !text.contains("RankScan")));
+    }
+    sql.execute("INSERT INTO t (id, label) VALUES (1, 'a');")
+        .unwrap();
+    assert!(sql
+        .execute("SELECT * FROM t WHERE label > 1 ORDER BY id LIMIT 0;")
+        .is_err());
+}
+
+#[test]
+fn ranked_page_cutoff_keeps_bulk_reads_on_one_pass() {
+    use std::fmt::Write;
+    let dir = TempDir::new("ranked-bulk");
+    let mut sql = SqlEngine::open(dir.wal()).unwrap();
+    let mut batch =
+        String::from("CREATE TABLE logs (id INT PRIMARY KEY, score INT, label TEXT); BEGIN;");
+    for id in 0..600 {
+        let score = (id * 37) % 23;
+        writeln!(
+            batch,
+            "INSERT INTO logs (id, score, label) VALUES ({id}, {score}, 'tag:{id}');"
+        )
+        .unwrap();
+    }
+    batch.push_str("COMMIT;");
+    sql.execute(&batch).unwrap();
+    let base = "SELECT * FROM logs ORDER BY score DESC";
+    let expected = sql.execute(&format!("{base};")).unwrap();
+    for (limit, offset) in [(256, 250), (257, 250), (1, 599), (0, 400)] {
+        let query = format!("{base} LIMIT {limit} OFFSET {offset};");
+        let plan = sql.execute(&format!("EXPLAIN {query}")).unwrap();
+        let stage = if limit <= 256 { "RankScan(" } else { "TopN(" };
+        assert!(matches!(&plan[0], SqlResult::Explain(text) if text.contains(stage)));
+        let actual = sql.execute(&query).unwrap();
+        assert_eq!(
+            rows(&actual[0]).1,
+            &rows(&expected[0]).1[offset..offset + limit]
+        );
+    }
+}

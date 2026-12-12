@@ -245,15 +245,8 @@ impl Parser {
         } else {
             None
         };
-        let limit = if self.consume_word("LIMIT") {
-            let token = self.advance().clone();
-            match token.kind {
-                TokenKind::Integer(value) if value >= 0 => Some(value as usize),
-                _ => return Err(error(token.pos, "LIMIT expects a nonnegative integer")),
-            }
-        } else {
-            None
-        };
+        let limit = self.row_count("LIMIT")?;
+        let offset = self.row_count("OFFSET")?.unwrap_or(0);
         Ok(Select {
             table,
             join,
@@ -262,7 +255,24 @@ impl Parser {
             group_by,
             order_by,
             limit,
+            offset,
         })
+    }
+
+    fn row_count(&mut self, clause: &str) -> io::Result<Option<usize>> {
+        if !self.consume_word(clause) {
+            return Ok(None);
+        }
+        let token = self.advance();
+        if let TokenKind::Integer(value) = token.kind {
+            if let Ok(count) = usize::try_from(value) {
+                return Ok(Some(count));
+            }
+        }
+        Err(error(
+            token.pos,
+            &format!("{clause} expects a nonnegative integer"),
+        ))
     }
 
     fn table_alias(&mut self) -> io::Result<Option<String>> {
@@ -295,7 +305,13 @@ impl Parser {
         let first = self.column_ref()?;
         self.expect_simple(TokenKind::Eq, "'=' in JOIN condition")?;
         let second = self.column_ref()?;
-        Ok(Some(Join { kind, table, left_alias, right_alias, operands: (first, second) }))
+        Ok(Some(Join {
+            kind,
+            table,
+            left_alias,
+            right_alias,
+            operands: (first, second),
+        }))
     }
 
     fn update(&mut self) -> io::Result<Statement> {
@@ -373,7 +389,7 @@ impl Parser {
         let has_operand = match self.tokens.get(self.offset + 1).map(|token| &token.kind) {
             Some(TokenKind::Word(word)) => !matches!(
                 word.as_str(),
-                "AND" | "OR" | "IS" | "ORDER" | "GROUP" | "LIMIT"
+                "AND" | "OR" | "IS" | "ORDER" | "GROUP" | "LIMIT" | "OFFSET"
             ),
             Some(TokenKind::LeftParen | TokenKind::Integer(_) | TokenKind::String(_)) => true,
             _ => false,

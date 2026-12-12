@@ -327,9 +327,24 @@ impl Transaction {
     pub(crate) fn visit_prefix_with_lookup(
         &self,
         prefix: &str,
+        visit: impl FnMut(&str, &str, &SnapshotLookup<'_>) -> io::Result<()>,
+    ) -> Result<(), TxnError> {
+        self.visit_prefix_page(prefix, 0, usize::MAX, visit)
+    }
+
+    /// Window the merged visible stream, never the underlying version chains.
+    /// The visitor runs under the same lock as a full prefix scan.
+    pub(crate) fn visit_prefix_page(
+        &self,
+        prefix: &str,
+        mut skip: usize,
+        mut remaining: usize,
         mut visit: impl FnMut(&str, &str, &SnapshotLookup<'_>) -> io::Result<()>,
     ) -> Result<(), TxnError> {
         self.ensure_open()?;
+        if remaining == 0 {
+            return Ok(());
+        }
         let inner = self.store.lock()?;
         let lookup = SnapshotLookup {
             versions: &inner.versions,
@@ -347,11 +362,23 @@ impl Transaction {
             .take_while(|(key, _)| key.starts_with(prefix))
             .peekable();
 
+        let mut page_complete = |key: &str, value: &str| -> io::Result<bool> {
+            if skip > 0 {
+                skip -= 1;
+                return Ok(false);
+            }
+            visit(key, value, &lookup)?;
+            remaining -= 1;
+            Ok(remaining == 0)
+        };
+
         // A private write, including a tombstone, replaces the snapshot value.
         for (key, chain) in committed {
             while let Some((write_key, value)) = writes.next_if(|(write_key, _)| *write_key < key) {
                 if let Some(value) = value {
-                    visit(write_key, value, &lookup)?;
+                    if page_complete(write_key, value)? {
+                        return Ok(());
+                    }
                 }
             }
             let value = match writes.next_if(|(write_key, _)| *write_key == key) {
@@ -363,12 +390,16 @@ impl Transaction {
                     .map(|version| &version.value),
             };
             if let Some(value) = value {
-                visit(key, value, &lookup)?;
+                if page_complete(key, value)? {
+                    return Ok(());
+                }
             }
         }
         for (key, value) in writes {
             if let Some(value) = value {
-                visit(key, value, &lookup)?;
+                if page_complete(key, value)? {
+                    return Ok(());
+                }
             }
         }
         Ok(())

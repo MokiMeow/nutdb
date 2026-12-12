@@ -84,3 +84,23 @@ sample, median of five samples, release build. In a Linux cloud run with Rust
 for the reference. This is an in-memory selective-query microbenchmark, not an
 overall database throughput claim; results depend on workload and host. No
 fsync or durability guarantee is removed to obtain the improvement.
+
+## Plain SQL page latency
+
+Run `cargo run --release --example sql_page` on each revision with the same
+example file. The example builds 16,384 two-column rows, warms each query
+once, then reports the median of 51 single-threaded `SELECT *` queries
+with LIMIT 20. Each timed iteration includes SQL parsing and execution.
+Setup and checks against the warmup result are outside the timer.
+
+Measured on an AMD EPYC 9V45 Linux VM, Rust 1.100.1, release defaults.
+Values are medians of three alternating process runs, in microseconds.
+
+| Offset | aa22ae8 | PageScan |
+| ---: | ---: | ---: |
+| 0 | 2,610 | 4.28 |
+| 8,192 | 2,580 | 66.93 |
+| 16,364 | 2,608 | 129.50 |
+
+These warm in-process timings cover unfiltered, unordered reads only.
+Sorted or filtered queries use different plans.

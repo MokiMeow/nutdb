@@ -107,10 +107,7 @@ fn demo() -> io::Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "recovery mismatch",
-        ))
+        Err(io::Error::new(io::ErrorKind::Other, "recovery mismatch"))
     }
 }
 

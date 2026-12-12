@@ -13,8 +13,8 @@ use std::io;
 use std::path::Path;
 
 use crate::catalog::{
-    check_type, decode_row, encode_row, load_schema, row_key, row_key_for_primary, row_prefix,
-    save_schema, Schema,
+    check_type, decode_column, decode_row, encode_row, load_schema, row_key, row_key_for_primary,
+    row_prefix, save_schema, Schema,
 };
 use crate::txn::{MvccStore, Transaction, TxnError};
 
@@ -25,7 +25,7 @@ use super::ast::{
 };
 use super::join::JoinPlan;
 use super::parser::parse;
-use super::plan::{plan_access, plan_select, Access, Plan};
+use super::plan::{plan_access, plan_select, window_size, Access, Plan};
 
 type Row = Vec<Value>;
 
@@ -419,9 +419,66 @@ fn select_rows(txn: &Transaction, select: &Select) -> io::Result<SqlResult> {
     let schema = load_schema(txn, &select.table)?;
     validate_filter(select.filter.as_ref(), &schema)?;
     let plan = plan_select(select, &schema);
+    if let Some((column, ascending, capacity)) = plan.rank_at_scan() {
+        let index = order_index(&schema, column)?;
+        let mut top = TopRows::new(ascending, capacity);
+        if capacity > 0 {
+            txn.visit_prefix(&row_prefix(&schema.name), |key, encoded| {
+                top.offer(decode_column(encoded, &schema, index)?, || key.to_owned());
+                Ok(())
+            })
+            .map_err(txn_error)?;
+        }
+        // Never re-enter the store inside visit_prefix. The transaction pins
+        // this snapshot and its private writes across the two read phases.
+        let mut rows = Vec::new();
+        for key in top.sorted().skip(select.offset) {
+            let encoded = txn.get(&key).map_err(txn_error)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sql: ranked row missing from snapshot",
+                )
+            })?;
+            rows.push(decode_row(&encoded, &schema)?);
+        }
+        return project_rows(&schema, &select.projection, rows);
+    }
+    if plan.counts_at_scan() {
+        // Bind first so ORDER BY aliases are checked even on empty inputs.
+        let grouped = GroupedQuery::bind(select, &schema)?;
+        let mut count = 0_i64;
+        txn.visit_prefix(&row_prefix(&schema.name), |_, _| {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| input("sql: COUNT overflow"))?;
+            Ok(())
+        })
+        .map_err(txn_error)?;
+        return grouped.finish_count(count);
+    }
+    if plan.pages_at_scan() {
+        let mut page = Vec::new();
+        txn.visit_prefix_page(
+            &row_prefix(&schema.name),
+            select.offset,
+            select.limit.unwrap_or(usize::MAX),
+            |_, encoded, _| {
+                page.push(decode_row(encoded, &schema)?);
+                Ok(())
+            },
+        )
+        .map_err(txn_error)?;
+        return project_rows(&schema, &select.projection, page);
+    }
     execute_selection(select, &schema, |visit| {
         visit_matching_rows(txn, &schema, &plan, visit)
     })
+}
+
+fn order_index(schema: &Schema, column: &str) -> io::Result<usize> {
+    schema
+        .column_index(column)
+        .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))
 }
 
 fn execute_selection(
@@ -437,20 +494,27 @@ fn execute_selection(
     let order = select
         .order_by
         .as_ref()
-        .map(|(column, ascending)| {
-            schema
-                .column_index(column)
-                .map(|index| (index, *ascending))
-                .ok_or_else(|| input(&format!("sql: unknown ORDER BY column '{column}'")))
-        })
+        .map(|(column, ascending)| order_index(schema, column).map(|index| (index, *ascending)))
         .transpose()?;
     if let (Some((index, ascending)), Some(limit)) = (order, select.limit) {
-        let materialized = top_rows(index, ascending, limit, visit)?;
+        let mut top = TopRows::new(ascending, window_size(limit, select.offset));
+        visit(&mut |row| {
+            // Even a zero limit must still visit and evaluate all predicates.
+            if limit > 0 {
+                top.offer(row[index].clone(), || row);
+            }
+            Ok(())
+        })?;
+        let materialized = top.sorted().skip(select.offset).collect();
         return project_rows(schema, &select.projection, materialized);
     }
     let mut rows = Vec::new();
+    // Only unordered scans can discard the prefix before sorting.
+    let mut skip = if order.is_none() { select.offset } else { 0 };
     visit(&mut |row| {
-        if select.limit.is_none_or(|limit| rows.len() < limit) {
+        if skip > 0 {
+            skip -= 1;
+        } else if select.limit.is_none_or(|limit| rows.len() < limit) {
             rows.push(row);
         }
         Ok(())
@@ -464,6 +528,7 @@ fn execute_selection(
                 order.reverse()
             }
         });
+        rows.drain(..select.offset.min(rows.len()));
     }
     project_rows(schema, &select.projection, rows)
 }
@@ -473,12 +538,21 @@ fn project_rows(
     columns: &Projection,
     materialized: Vec<Row>,
 ) -> io::Result<SqlResult> {
-    let (columns, indexes) = projection(schema, columns)?;
+    let (names, indexes) = projection(schema, columns)?;
+    if matches!(columns, Projection::All) {
+        return Ok(SqlResult::Rows {
+            columns: names,
+            rows: materialized,
+        });
+    }
     let rows = materialized
         .into_iter()
         .map(|row| indexes.iter().map(|index| row[*index].clone()).collect())
         .collect();
-    Ok(SqlResult::Rows { columns, rows })
+    Ok(SqlResult::Rows {
+        columns: names,
+        rows,
+    })
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -487,41 +561,50 @@ enum SortKey {
     Descending(Reverse<Value>),
 }
 
-fn top_rows(
-    index: usize,
+// Use the same stable ordering for full rows and deferred row keys.
+// The ordinal is unique, so comparisons never depend on the payload.
+struct TopRows<T> {
+    heap: BinaryHeap<(SortKey, usize, T)>,
     ascending: bool,
-    limit: usize,
-    visit: impl FnOnce(&mut dyn FnMut(Row) -> io::Result<()>) -> io::Result<()>,
-) -> io::Result<Vec<Row>> {
-    let mut heap = BinaryHeap::new();
-    let mut ordinal = 0;
-    visit(&mut |row| {
-        if limit == 0 {
-            return Ok(());
+    capacity: usize,
+    ordinal: usize,
+}
+
+impl<T: Ord> TopRows<T> {
+    fn new(ascending: bool, capacity: usize) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            ascending,
+            capacity,
+            ordinal: 0,
         }
-        let key = row[index].clone();
-        let key = if ascending {
-            SortKey::Ascending(key)
+    }
+
+    fn offer(&mut self, value: Value, payload: impl FnOnce() -> T) {
+        let key = if self.ascending {
+            SortKey::Ascending(value)
         } else {
-            SortKey::Descending(Reverse(key))
+            SortKey::Descending(Reverse(value))
         };
-        // The scan ordinal preserves the full sort's stable ordering of ties.
-        let candidate = (key, ordinal, row);
-        ordinal += 1;
-        if heap.len() < limit {
-            heap.push(candidate);
-        } else if let Some(mut worst) = heap.peek_mut() {
-            if candidate < *worst {
-                *worst = candidate;
+        let ordinal = self.ordinal;
+        self.ordinal += 1;
+        if self.heap.len() < self.capacity {
+            self.heap.push((key, ordinal, payload()));
+        } else if let Some(mut worst) = self.heap.peek_mut() {
+            // A tie always loses to the earlier row. Allocate a row key
+            // only when the candidate will actually enter the heap.
+            if key < worst.0 {
+                *worst = (key, ordinal, payload());
             }
         }
-        Ok(())
-    })?;
-    Ok(heap
-        .into_sorted_vec()
-        .into_iter()
-        .map(|(_, _, row)| row)
-        .collect())
+    }
+
+    fn sorted(self) -> impl Iterator<Item = T> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, _, payload)| payload)
+    }
 }
 
 fn visit_matching_rows(

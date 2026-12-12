@@ -118,11 +118,19 @@ pub fn lex(source: &str) -> io::Result<Vec<Token>> {
                 let start = offset;
                 if bytes[offset] == b'-' {
                     offset += 1;
-                    if !bytes.get(offset).map(|byte| byte.is_ascii_digit()).unwrap_or(false) {
+                    if !bytes
+                        .get(offset)
+                        .map(|byte| byte.is_ascii_digit())
+                        .unwrap_or(false)
+                    {
                         return Err(error(pos, "expected digits after '-'"));
                     }
                 }
-                while bytes.get(offset).map(|byte| byte.is_ascii_digit()).unwrap_or(false) {
+                while bytes
+                    .get(offset)
+                    .map(|byte| byte.is_ascii_digit())
+                    .unwrap_or(false)
+                {
                     offset += 1;
                 }
                 let value = source[start..offset]

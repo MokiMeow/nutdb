@@ -44,16 +44,13 @@ fn search(history: &[HistoryEntry], used: &mut [bool], state: Option<String>) ->
         used[index] = true;
         let succeeds = match (&entry.operation, &entry.outcome) {
             (_, Outcome::Fail) => search(history, used, state.clone()),
-            (Operation::Write(value), Outcome::Ok(_)) => {
-                search(history, used, Some(value.clone()))
-            }
+            (Operation::Write(value), Outcome::Ok(_)) => search(history, used, Some(value.clone())),
             (Operation::Read, Outcome::Ok(observed)) if observed == &state => {
                 search(history, used, state.clone())
             }
             (Operation::Read, Outcome::Ok(_)) => false,
             (Operation::Write(value), Outcome::Info) => {
-                search(history, used, state.clone())
-                    || search(history, used, Some(value.clone()))
+                search(history, used, state.clone()) || search(history, used, Some(value.clone()))
             }
             (Operation::Read, Outcome::Info) => search(history, used, state.clone()),
         };
@@ -65,14 +62,8 @@ fn search(history: &[HistoryEntry], used: &mut [bool], state: Option<String>) ->
     false
 }
 
-fn has_unordered_predecessor(
-    history: &[HistoryEntry],
-    used: &[bool],
-    candidate: usize,
-) -> bool {
+fn has_unordered_predecessor(history: &[HistoryEntry], used: &[bool], candidate: usize) -> bool {
     history.iter().enumerate().any(|(index, other)| {
-        !used[index]
-            && index != candidate
-            && other.complete < history[candidate].invoke
+        !used[index] && index != candidate && other.complete < history[candidate].invoke
     })
 }
