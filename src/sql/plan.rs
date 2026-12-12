@@ -49,7 +49,34 @@ fn primary_equality(expr: &Expr, primary: &str) -> Option<Value> {
     }
 }
 
+pub(super) fn window_size(limit: usize, offset: usize) -> usize {
+    if limit == 0 {
+        0
+    } else {
+        limit.saturating_add(offset)
+    }
+}
+
 impl Plan {
+    // Without a predicate, join or aggregate, a visible key identifies a
+    // result row even when the projected columns omit the ordering column.
+    pub(super) fn rank_at_scan(&self) -> Option<(&str, bool, usize)> {
+        let (column, ascending) = self.select.order_by.as_ref()?;
+        let limit = self.select.limit?;
+        // Point reads are cheap for a page but can dominate a bulk export.
+        // Bound the extra lookups independently of the offset: skipped keys
+        // take heap space but never trigger a second read.
+        const MAX_DEFERRED_FETCHES: usize = 256;
+        if limit > MAX_DEFERRED_FETCHES
+            || self.select.filter.is_some()
+            || self.select.join.is_some()
+            || self.select.is_grouped()
+        {
+            return None;
+        }
+        Some((column, *ascending, window_size(limit, self.select.offset)))
+    }
+
     // Only COUNT(*) depends exclusively on row visibility. COUNT(column)
     // must inspect NULLs, and a filter may still fail on an individual row.
     pub(super) fn counts_at_scan(&self) -> bool {
@@ -87,6 +114,18 @@ impl Plan {
 
 impl fmt::Display for Plan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((column, ascending, limit)) = self.rank_at_scan() {
+            let direction = if ascending { "ASC" } else { "DESC" };
+            write!(
+                formatter,
+                "RankScan(table={}, order={column} {direction}, limit={limit})",
+                self.select.table
+            )?;
+            if self.select.offset != 0 {
+                write!(formatter, " -> Offset({})", self.select.offset)?;
+            }
+            return write!(formatter, " -> Fetch -> Project");
+        }
         if self.counts_at_scan() {
             write!(formatter, "CountScan(table={})", self.select.table)?;
             return format_window(&self.select, formatter);
@@ -131,11 +170,7 @@ pub(super) fn format_select_tail(
         )?;
     } else if let (Some((column, ascending)), Some(limit)) = (&select.order_by, select.limit) {
         let direction = if *ascending { "ASC" } else { "DESC" };
-        let limit = if limit == 0 {
-            0
-        } else {
-            limit.saturating_add(select.offset)
-        };
+        let limit = window_size(limit, select.offset);
         write!(
             formatter,
             " -> TopN({column} {direction}, limit={limit}) -> Project"

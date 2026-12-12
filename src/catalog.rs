@@ -101,6 +101,22 @@ pub fn encode_row(row: &[Value]) -> String {
         .join(":")
 }
 
+/// Read one typed sort value without allocating the other fields. Every field
+/// is hex, so an embedded colon in the original text cannot split a value.
+pub(crate) fn decode_column(encoded: &str, schema: &Schema, index: usize) -> io::Result<Value> {
+    let column = schema
+        .columns
+        .get(index)
+        .ok_or_else(|| invalid("catalog: missing column"))?;
+    let field = encoded
+        .split(':')
+        .nth(index)
+        .ok_or_else(|| invalid("catalog: row column count mismatch"))?;
+    let value = decode_value(&unhex(field)?)?;
+    check_type(&value, &column.data_type)?;
+    Ok(value)
+}
+
 pub fn decode_row(encoded: &str, schema: &Schema) -> io::Result<Vec<Value>> {
     let values: io::Result<Vec<Value>> = encoded
         .split(':')

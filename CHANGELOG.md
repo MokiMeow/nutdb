@@ -7,6 +7,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Rank small unfiltered ordered pages by one column and fetch only the selected
+  rows from the pinned snapshot. `EXPLAIN` shows `RankScan`.
 - Count visible keys for whole-table COUNT(*) queries without decoding row contents.
 - Stop plain SQL scans after the requested page and show `PageScan` in EXPLAIN.
 - Page SQL results with OFFSET, including joins and grouped queries.
